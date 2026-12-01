@@ -1,9 +1,7 @@
-"""Eager GR attention over paged context and a group-owned beam arena.
+"""SM120 CuTe attention over paged context and a group-owned beam arena.
 
-The _prefill_attention/_decode_attention methods are the operation boundary for
-a future kernel. Their defaults use the torch_*_attention functions below.
-Context plus selected ancestry is one softmax domain; scratch is bounded by a
-query block for prefill and one beam for decode.
+Prefill reuses paged FA4; decode reads context and selected beam ancestry.
+The Torch functions remain independent numerical references.
 """
 
 from __future__ import annotations
@@ -13,8 +11,16 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.ops.attention.flash_attention_v4_sm120 import (
+    flash_attn_with_kvcache,
+)
+from sglang.kernels.ops.attention.gr_paged_decode_attention_sm120 import (
+    gr_paged_decode_attention,
+)
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
+from sglang.srt.utils.device import get_device_capability
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata
@@ -25,6 +31,9 @@ class _PrefillMetadata:
     context_pages: torch.Tensor
     context_len: int
     prefix_len: int
+    block_table: torch.Tensor
+    cache_seqlens: torch.Tensor
+    cu_seqlens_q: torch.Tensor
 
 
 def _context_locations(pages, length, page_size):
@@ -150,6 +159,8 @@ class GRPagedAttentionBackend(AttentionBackend):
         super().__init__()
         config = runner.server_args.resolved_dict()
         validate_gr_paged_configuration(config)
+        if get_device_capability() != (12, 0):
+            raise ValueError("this gr_paged backend requires SM120")
         self.req_to_token_pool = runner.req_to_token_pool
         self.token_to_kv_pool = runner.token_to_kv_pool
         self.page_size = runner.page_size
@@ -174,18 +185,36 @@ class GRPagedAttentionBackend(AttentionBackend):
             if meta is None or meta.page_size != self.page_size:
                 raise ValueError("gr_paged decode requires matching GR page metadata")
             self.forward_metadata = meta
+            self.context_lens = torch.tensor(
+                [meta.context_len], dtype=torch.int32, device=meta.context_pages.device
+            )
+            self.history_lens = torch.tensor(
+                [meta.step + 1], dtype=torch.int32, device=meta.context_pages.device
+            )
         elif batch.forward_mode.is_extend() and not batch.forward_mode.is_mixed():
             if len(batch.extend_seq_lens_cpu) != 1:
                 raise ValueError("gr_paged supports one admitted GR group per batch")
             prefix = batch.extend_prefix_lens_cpu[0]
-            context_len = prefix + batch.extend_seq_lens_cpu[0]
-            if context_len < 1 or batch.extend_seq_lens_cpu[0] < 1:
+            query_len = batch.extend_seq_lens_cpu[0]
+            context_len = prefix + query_len
+            if context_len < 1 or query_len < 1:
                 raise ValueError("gr_paged requires a nonempty prefill suffix")
             context_locs = self.req_to_token_pool.req_to_token[
                 batch.req_pool_indices[0], :context_len
             ]
             pages = (context_locs[:: self.page_size] // self.page_size).clone()
-            self.forward_metadata = _PrefillMetadata(pages, context_len, prefix)
+            self.forward_metadata = _PrefillMetadata(
+                context_pages=pages,
+                context_len=context_len,
+                prefix_len=prefix,
+                block_table=pages.unsqueeze(0).to(torch.int32),
+                cache_seqlens=torch.tensor(
+                    [context_len], dtype=torch.int32, device=pages.device
+                ),
+                cu_seqlens_q=torch.tensor(
+                    [0, query_len], dtype=torch.int32, device=pages.device
+                ),
+            )
         elif not batch.forward_mode.is_idle():
             raise ValueError("gr_paged supports eager prefill and decode only")
 
@@ -211,25 +240,46 @@ class GRPagedAttentionBackend(AttentionBackend):
         return output.reshape(q.shape[0], -1)
 
     def _prefill_attention(self, q, key_pool, value_pool, meta, scale):
-        return torch_prefill_attention(
-            q,
-            key_pool,
-            value_pool,
-            meta.context_pages,
-            meta.context_len,
-            self.page_size,
-            meta.prefix_len,
-            scale,
+        kv_heads, head_dim = key_pool.shape[-2:]
+        return flash_attn_with_kvcache(
+            q=q,
+            k_cache=paged_kv_view(key_pool, self.page_size, kv_heads, head_dim),
+            v_cache=paged_kv_view(value_pool, self.page_size, kv_heads, head_dim),
+            page_table=meta.block_table,
+            cache_seqlens=meta.cache_seqlens,
+            cu_seqlens_q=meta.cu_seqlens_q,
+            max_seqlen_q=q.shape[0],
+            max_seqlen_k=meta.context_len,
+            softmax_scale=scale,
+            causal=True,
+            num_splits=1,
+            return_softmax_lse=False,
         )
 
     def forward_decode(self, q, k, v, layer, batch, save_kv_cache=True, **kwargs):
         self._write_kv(k, v, layer, batch, save_kv_cache)
         key_pool, value_pool = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
-        query = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+        query = q.reshape(
+            1,
+            self.forward_metadata.beam_width,
+            layer.tp_q_head_num,
+            layer.head_dim,
+        )
         output = self._decode_attention(
             query, key_pool, value_pool, self.forward_metadata, layer.scaling
         )
         return output.reshape(q.shape[0], -1)
 
     def _decode_attention(self, q, key_pool, value_pool, meta, scale):
-        return torch_decode_attention(q, key_pool, value_pool, meta, scale)
+        return gr_paged_decode_attention(
+            q=q,
+            key_pool=key_pool,
+            value_pool=value_pool,
+            context_pages=meta.context_pages.unsqueeze(0),
+            beam_pages=meta.beam_pages.unsqueeze(0),
+            ancestor_columns=meta.topk_indices.unsqueeze(0),
+            context_lens=self.context_lens,
+            history_lens=self.history_lens,
+            page_size=meta.page_size,
+            scale=scale,
+        )
