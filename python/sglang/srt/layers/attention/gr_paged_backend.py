@@ -1,6 +1,6 @@
-"""Eager GR attention over paged context and a group-owned beam arena.
+"""GR attention over paged context and a group-owned beam arena.
 
-Prefill reuses FA3; Hopper BF16 decode uses the CuTe paged operator.
+Prefill reuses FA4; Hopper BF16 decode uses the CuTe paged operator.
 Context plus selected ancestry is one softmax domain during decode.
 """
 
@@ -12,13 +12,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.ops.attention.flash_attention_v3 import flash_attn_with_kvcache
+from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_with_kvcache
 from sglang.kernels.ops.attention.gr_paged_decode_attention import (
     gr_paged_decode_attention,
 )
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata
@@ -29,7 +30,7 @@ class _PrefillMetadata:
     context_pages: torch.Tensor
     context_len: int
     prefix_len: int
-    fa3_page_size: int
+    prefill_page_size: int
     block_table: torch.Tensor
     cache_seqlens: torch.Tensor
     cu_seqlens_q: torch.Tensor
@@ -109,18 +110,18 @@ def torch_decode_attention(
 
 
 def validate_gr_paged_configuration(config):
-    """One startup guard for the explicitly bounded eager GR POC."""
+    """One startup guard for the explicitly bounded GR backend."""
     required = {
         "enable_gr": True,
         "attention_backend": "gr_paged",
-        "disable_overlap_schedule": True,
         "chunked_prefill_size": -1,
         "cuda_graph_backend_decode": "disabled",
-        "cuda_graph_backend_prefill": "disabled",
     }
     for name, expected in required.items():
         if config.get(name) != expected:
             raise ValueError(f"gr_paged requires {name}={expected!r}")
+    if config.get("cuda_graph_backend_prefill") not in ("disabled", "breakable"):
+        raise ValueError("gr_paged requires prefill Graph disabled or breakable")
     if config.get("tp_size", 1) not in (1, 2, 4):
         raise ValueError("gr_paged currently supports TP=1, 2 or 4")
     if not isinstance(config.get("page_size"), int) or config["page_size"] <= 0:
@@ -182,12 +183,12 @@ class GRPagedAttentionBackend(AttentionBackend):
             if meta is None or meta.page_size != self.page_size:
                 raise ValueError("gr_paged decode requires matching GR page metadata")
             self.forward_metadata = meta
-            self.context_lens = torch.tensor(
+            self.context_lens = async_h2d(
                 [meta.context_len],
                 dtype=torch.int32,
                 device=meta.context_pages.device,
             )
-            self.history_lens = torch.tensor(
+            self.history_lens = async_h2d(
                 [meta.step + 1],
                 dtype=torch.int32,
                 device=meta.context_pages.device,
@@ -203,10 +204,10 @@ class GRPagedAttentionBackend(AttentionBackend):
             context_locs = self.req_to_token_pool.req_to_token[
                 batch.req_pool_indices[0], :context_len
             ]
-            pages = (context_locs[:: self.page_size] // self.page_size).clone()
-            # Subdivide allocator pages for FA3 without moving KV.
-            fa3_page_size = gcd(self.page_size, 64)
-            ratio = self.page_size // fa3_page_size
+            pages = context_locs[:: self.page_size] // self.page_size
+            # Subdivide allocator pages into zero-copy prefill KV views.
+            prefill_page_size = gcd(self.page_size, 64)
+            ratio = self.page_size // prefill_page_size
             block_table = pages.unsqueeze(0).to(torch.int32)
             if ratio > 1:
                 offsets = torch.arange(ratio, dtype=torch.int32, device=pages.device)
@@ -215,12 +216,12 @@ class GRPagedAttentionBackend(AttentionBackend):
                 context_pages=pages,
                 context_len=context_len,
                 prefix_len=prefix,
-                fa3_page_size=fa3_page_size,
+                prefill_page_size=prefill_page_size,
                 block_table=block_table,
-                cache_seqlens=torch.tensor(
+                cache_seqlens=async_h2d(
                     [context_len], dtype=torch.int32, device=pages.device
                 ),
-                cu_seqlens_q=torch.tensor(
+                cu_seqlens_q=async_h2d(
                     [0, query_len], dtype=torch.int32, device=pages.device
                 ),
             )
@@ -250,7 +251,7 @@ class GRPagedAttentionBackend(AttentionBackend):
 
     def _prefill_attention(self, q, key_pool, value_pool, meta, scale):
         kv_heads, head_dim = key_pool.shape[-2:]
-        page_size = meta.fa3_page_size
+        page_size = meta.prefill_page_size
         return flash_attn_with_kvcache(
             q=q,
             k_cache=paged_kv_view(key_pool, page_size, kv_heads, head_dim),
@@ -280,15 +281,17 @@ class GRPagedAttentionBackend(AttentionBackend):
         return output.reshape(q.shape[0], -1)
 
     def _decode_attention(self, q, key_pool, value_pool, meta, scale):
+        context_pages, beam_pages, ancestor_columns = meta.decode_views
         return gr_paged_decode_attention(
             q=q,
             key_pool=key_pool,
             value_pool=value_pool,
-            context_pages=meta.context_pages.unsqueeze(0),
-            beam_pages=meta.beam_pages.unsqueeze(0),
-            ancestor_columns=meta.topk_indices.unsqueeze(0),
+            context_pages=context_pages,
+            beam_pages=beam_pages,
+            ancestor_columns=ancestor_columns,
             context_lens=self.context_lens,
             history_lens=self.history_lens,
             page_size=meta.page_size,
             scale=scale,
+            _workspace=meta.decode_workspace,
         )

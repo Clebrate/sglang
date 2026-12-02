@@ -7,9 +7,9 @@ from unittest.mock import Mock
 
 import torch
 
-from sglang.kernels.ops.attention.flash_attention_v3 import (
-    _is_fa3_supported,
+from sglang.kernels.ops.attention.flash_attention_v4 import (
     flash_attn_with_kvcache,
+    is_flash_attention_v4_available,
 )
 from sglang.kernels.ops.attention.gr_paged_decode_attention import (
     gr_paged_decode_attention,
@@ -276,7 +276,16 @@ class TestGRPagedAttention(unittest.TestCase):
             cuda_graph_backend_prefill="disabled",
         )
         for tp in (1, 2, 4):
-            validate_gr_paged_configuration({**base, "tp_size": tp})
+            for disable_overlap in (False, True):
+                for prefill_graph in ("disabled", "breakable"):
+                    validate_gr_paged_configuration(
+                        {
+                            **base,
+                            "tp_size": tp,
+                            "disable_overlap_schedule": disable_overlap,
+                            "cuda_graph_backend_prefill": prefill_graph,
+                        }
+                    )
         for key, value in dict(
             enable_gr=False,
             page_size=0,
@@ -287,8 +296,8 @@ class TestGRPagedAttention(unittest.TestCase):
             enable_hierarchical_cache=True,
             enable_lora=True,
             chunked_prefill_size=256,
-            disable_overlap_schedule=False,
             decode_attention_backend="flashinfer",
+            cuda_graph_backend_decode="full",
             cuda_graph_backend_prefill="full",
             quantization="fp8",
         ).items():
@@ -296,11 +305,13 @@ class TestGRPagedAttention(unittest.TestCase):
                 validate_gr_paged_configuration({**base, key: value})
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "FA3 prefill requires CUDA")
-class TestFA3GRPagedPrefillAttention(unittest.TestCase):
+@unittest.skipUnless(torch.cuda.is_available(), "FA4 prefill requires CUDA")
+class TestFA4GRPagedPrefillAttention(unittest.TestCase):
     def setUp(self):
-        if not _is_fa3_supported():
-            self.skipTest("SGLang FA3 does not support this device")
+        if not is_flash_attention_v4_available():
+            self.skipTest("SGLang FA4 CuTe kernels are unavailable")
+        if torch.cuda.get_device_capability()[0] not in (9, 10, 11, 12):
+            self.skipTest("FA4 paged prefill requires Hopper or Blackwell")
         torch.manual_seed(17)
         tf32 = torch.backends.cuda.matmul.allow_tf32
         self.addCleanup(setattr, torch.backends.cuda.matmul, "allow_tf32", tf32)
@@ -323,15 +334,15 @@ class TestFA3GRPagedPrefillAttention(unittest.TestCase):
         )
         backend.init_forward_metadata(batch)
         meta = backend.forward_metadata
-        self.assertEqual(meta.fa3_page_size, gcd(metadata.page_size, 64))
+        self.assertEqual(meta.prefill_page_size, gcd(metadata.page_size, 64))
         self.assertEqual(meta.cache_seqlens.tolist(), [metadata.context_len])
         self.assertEqual(meta.cu_seqlens_q.tolist(), [0, len(q)])
         torch.testing.assert_close(meta.context_pages, metadata.context_pages)
         positions = torch.arange(metadata.context_len, device=q.device)
         slots = (
-            meta.block_table[0, positions // meta.fa3_page_size].long()
-            * meta.fa3_page_size
-            + positions % meta.fa3_page_size
+            meta.block_table[0, positions // meta.prefill_page_size].long()
+            * meta.prefill_page_size
+            + positions % meta.prefill_page_size
         )
         torch.testing.assert_close(slots, metadata.context_locs, atol=0, rtol=0)
         layer = SimpleNamespace(
@@ -354,7 +365,7 @@ class TestFA3GRPagedPrefillAttention(unittest.TestCase):
         strict_count = (error > 0.002 + 0.008 * rounded.abs()).sum().item()
         if strict_count:
             print(
-                f"FA3 prefill {tuple(actual.shape)}: original pointwise tolerance "
+                f"FA4 prefill {tuple(actual.shape)}: original pointwise tolerance "
                 f"failed at {strict_count}/{actual.numel()} elements; "
                 f"max error={error.max().item():.8g}, BF16 reference bound={bound:.8g}"
             )
@@ -452,7 +463,7 @@ class TestFA3GRPagedPrefillAttention(unittest.TestCase):
     def test_recsys_default_shape_precision(self):
         # Preserve the full shape/RNG of the two observed near-zero deviations.
         # Improved kernels may eliminate them: do not require a failure count
-        # or hard-code historical FA3 outputs.
+        # or hard-code historical kernel outputs.
         torch.manual_seed(42)
         q = torch.randn(4700, 16, 128, device="cuda", dtype=torch.bfloat16)
         k = torch.randn(4700, 8, 128, device=q.device, dtype=q.dtype)

@@ -15,6 +15,10 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+class _Req(SimpleNamespace):
+    pass
+
+
 class TestGRPrefillSelection(CustomTestCase):
     def make_coordinator(self):
         return BeamCoordinator(
@@ -36,9 +40,8 @@ class TestGRPrefillSelection(CustomTestCase):
             stop_token_ids=stop_ids,
             device=logits.device,
         )
-        req = SimpleNamespace(
-            beam_group=group, kv=SimpleNamespace(req_pool_idx=0), output_ids=[]
-        )
+        req = _Req(beam_group=group, kv=SimpleNamespace(req_pool_idx=0), output_ids=[])
+        self.req = req
         group.leader = req
         coordinator = self.make_coordinator()
         output = SimpleNamespace(beam=SimpleNamespace(leader_logits=logits))

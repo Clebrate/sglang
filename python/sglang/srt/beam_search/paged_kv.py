@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Callable
 
 import torch
@@ -29,6 +30,17 @@ class GRPagedForwardMetadata:
     beam_pages: torch.Tensor
     topk_indices: torch.Tensor
     out_cache_loc: torch.Tensor
+    decode_workspace: dict = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    @cached_property
+    def decode_views(self):
+        return (
+            self.context_pages.unsqueeze(0),
+            self.beam_pages.unsqueeze(0),
+            self.topk_indices.unsqueeze(0),
+        )
 
     def beam_locations(self) -> torch.Tensor:
         """Resolve [beam, history step] to physical token slots, excluding padding."""
@@ -119,7 +131,7 @@ class GRPagedKVState:
             )
         # Radix checkpointing can replace the leader's context mapping. Capture
         # it after checkpointing, never an earlier member-row alias.
-        context_locs = context_locs.to(dtype=torch.int64).clone()
+        context_locs = context_locs.to(dtype=torch.int64, copy=True)
         beam_columns = torch.arange(self.beam_width, device=self.beam_pages.device)
         topk_indices = torch.cat((self.history, beam_columns[:, None]), dim=1)
         self._prepared_topk_indices = topk_indices
@@ -156,9 +168,9 @@ class GRPagedKVState:
     def release(self, free_tokens: Callable[[torch.Tensor], None]) -> None:
         """Retire once, including aborts before member rows were created.
 
-        The eager POC has no overlapping forwards. Drain its current CUDA stream
-        before returning arena pages; a fatal stream error propagates to worker
-        teardown instead of returning potentially in-use storage to the pool.
+        Overlap scheduling orders this stream after the GR forward through its
+        coarse write-after-read barrier. Drain it before returning arena pages;
+        a fatal stream error propagates instead of recycling in-use storage.
         """
         if self.released:
             return

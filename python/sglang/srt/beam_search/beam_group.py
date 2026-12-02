@@ -24,6 +24,7 @@ split documented in coordinator.py.
 from __future__ import annotations
 
 import enum
+import weakref
 from typing import TYPE_CHECKING, List, Optional, Sequence
 
 import msgspec
@@ -35,6 +36,7 @@ from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.paged_kv import GRPagedKVState
+    from sglang.srt.managers.schedule_batch import Req
 
 
 class BeamGroupState(enum.Enum):
@@ -105,7 +107,7 @@ class BeamGroup:
 
         # Scheduler wiring, filled in from outside the search core. Members have
         # no Req, so their seq len and KV lengths are implied by the leader's.
-        self.leader = None
+        self._leader: Optional[weakref.ref] = None
         # Optional request-owned compact beam arena. Context stays on Req.kv.
         self.gr_paged_kv: Optional[GRPagedKVState] = None
         # Immutable catalog storage is shared by groups; frontier nodes belong
@@ -125,6 +127,14 @@ class BeamGroup:
         # Running total the GC has returned, so held KV is a host-side
         # arithmetic (allocated - freed) rather than a tensor read.
         self.slots_freed = 0
+
+    @property
+    def leader(self) -> Optional[Req]:
+        return None if self._leader is None else self._leader()
+
+    @leader.setter
+    def leader(self, req: Optional[Req]) -> None:
+        self._leader = None if req is None else weakref.ref(req)
 
     @property
     def num_member_rows(self) -> int:
@@ -147,6 +157,10 @@ class BeamGroup:
     def next_step_is_final(self) -> bool:
         """The upcoming selection hits max_new_tokens (decided host-side)."""
         return self.num_generated + 1 >= self.max_new_tokens
+
+    def launch_complete(self) -> bool:
+        """Whether the launch half has already staged the terminal selection."""
+        return self.num_generated >= self.max_new_tokens
 
     def advance_frontier(self, sel: SelectResult, tick: int = 0) -> None:
         """Launch half of one selection step: evolve the frontier tensor and

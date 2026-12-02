@@ -14,6 +14,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
+class _Req(SimpleNamespace):
+    pass
+
+
 class PageAllocator:
     """Nonadjacent physical pages expose accidental contiguous-arena assumptions."""
 
@@ -264,9 +268,8 @@ class TestGRPagedKV(unittest.TestCase):
             before = allocator.available_size()
             group = BeamGroup(beam_width=2, max_new_tokens=3)
             group.prompt_len = 3
-            group.leader = SimpleNamespace(
-                kv=SimpleNamespace(kv_committed_len=3, kv_allocated_len=3)
-            )
+            leader = _Req(kv=SimpleNamespace(kv_committed_len=3, kv_allocated_len=3))
+            group.leader = leader
             group.gr_paged_kv = GRPagedKVState(3, 2, 3, 4)
             group.gr_paged_kv.reserve(allocator)
             self.assertEqual(group.extra_uncached_tokens(), 8)
@@ -299,9 +302,8 @@ class TestGRPagedKV(unittest.TestCase):
         old_table = table.clone()
         group = BeamGroup(beam_width=2, max_new_tokens=3)
         group.prompt_len = 3
-        group.leader = SimpleNamespace(
-            output_ids=[], kv=SimpleNamespace(kv_committed_len=3)
-        )
+        leader = _Req(output_ids=[], kv=SimpleNamespace(kv_committed_len=3))
+        group.leader = leader
         group.all_rows = torch.tensor([0, 1])
         group.gr_paged_kv = GRPagedKVState(3, 2, 3, 4)
         group.gr_paged_kv.reserve(allocator)
@@ -344,7 +346,7 @@ class TestGRPagedKV(unittest.TestCase):
             (False, 1, 128, 128, None),
         ):
             with self.subTest(enabled=enabled, p=page_size, capacity=page_count):
-                req = SimpleNamespace(
+                req = _Req(
                     sampling_params=SamplingParams(
                         beam_width=17, n=17, max_new_tokens=3
                     ),

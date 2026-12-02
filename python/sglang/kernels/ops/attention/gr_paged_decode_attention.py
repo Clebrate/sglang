@@ -24,6 +24,7 @@ def gr_paged_decode_attention(
     history_lens,
     page_size,
     scale,
+    _workspace=None,
 ):
     inputs = (
         q,
@@ -35,6 +36,24 @@ def gr_paged_decode_attention(
         context_lens,
         history_lens,
     )
+    # The backend owns this scratch for one forward over its static KV pool.
+    if _workspace is not None and not torch.cuda.is_current_stream_capturing():
+        workspace_key = (
+            q.device,
+            q.dtype,
+            q.shape,
+            q.stride(),
+            page_size,
+            torch.cuda.current_stream(q.device).cuda_stream,
+        )
+        prepared = _workspace.get(workspace_key)
+        if prepared is not None:
+            compiled, num_splits, partials = prepared
+            out = torch.empty_like(q)
+            compiled(*inputs, out if num_splits == 1 else partials, out, float(scale))
+            return out
+    else:
+        _workspace = None
     tensor_specs = tuple((t.dtype, t.shape, t.stride()) for t in inputs)
     # Base alignment can change even when a pool's shape and strides do not.
     aligned_kv = ((key_pool.data_ptr() | value_pool.data_ptr()) & 15) == 0
@@ -106,6 +125,13 @@ def gr_paged_decode_attention(
                 options="--enable-tvm-ffi",
             )
         _COMPILED[cache_key] = compiled, num_splits
+
+    if _workspace is not None:
+        _workspace[workspace_key] = (
+            compiled,
+            num_splits,
+            partials if num_splits > 1 else None,
+        )
 
     # TVM FFI selects the CUDA device and stream from the input tensors.
     compiled(*tensors, float(scale))
@@ -340,7 +366,9 @@ class _GRPagedDecode:
             context_barriers = allocator.allocate_array(cutlass.Uint64, self.num_stages)
             empty_barriers = allocator.allocate_array(cutlass.Uint64, self.num_stages)
             value_barriers = allocator.allocate_array(cutlass.Uint64, self.num_stages)
-            value_empty_barriers = allocator.allocate_array(cutlass.Uint64, self.num_stages)
+            value_empty_barriers = allocator.allocate_array(
+                cutlass.Uint64, self.num_stages
+            )
             if warp_idx == 0:
                 with cute.arch.elect_one():
                     for stage in cutlass.range_constexpr(self.num_stages):
@@ -372,9 +400,8 @@ class _GRPagedDecode:
             ):
                 # Q alignment is independent of KV alignment and may change per call.
                 vector_q = (
-                    (q.iterator.toint() & 15) == 0
-                    and beam_begin + self.tile_m <= q.shape[1]
-                )
+                    q.iterator.toint() & 15
+                ) == 0 and beam_begin + self.tile_m <= q.shape[1]
             if vector_q:
                 q_copy_atom = cute.make_copy_atom(
                     cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
@@ -399,16 +426,15 @@ class _GRPagedDecode:
                         q_copy_src = cute.make_tensor(
                             cute.make_ptr(
                                 cutlass.BFloat16,
-                                cute.domain_offset((batch, q_beam, head, q_dim), q)
-                                .iterator.toint(),
+                                cute.domain_offset(
+                                    (batch, q_beam, head, q_dim), q
+                                ).iterator.toint(),
                                 cute.AddressSpace.gmem,
                                 assumed_align=16,
                             ),
                             q_copy_dst[None, row, col].layout,
                         )
-                        cute.copy(
-                            q_tiled_copy, q_copy_src, q_copy_dst[None, row, col]
-                        )
+                        cute.copy(q_tiled_copy, q_copy_src, q_copy_dst[None, row, col])
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(0)
             else:
@@ -436,27 +462,63 @@ class _GRPagedDecode:
                 if first_tile < last_tile:
                     # Prime K_0; it can be consumed before V_0 arrives.
                     self.produce_context_component(
-                        key_pool, sK, context_pages, batch, kv_head,
-                        first_tile, first_tile, context_len,
-                        tma_atom_k, tma_key, context_barriers, empty_barriers,
+                        key_pool,
+                        sK,
+                        context_pages,
+                        batch,
+                        kv_head,
+                        first_tile,
+                        first_tile,
+                        context_len,
+                        tma_atom_k,
+                        tma_key,
+                        context_barriers,
+                        empty_barriers,
                     )
                     for tile in cutlass.range(first_tile, last_tile - 1):
                         # Acquire the next K slot before waiting on old V slots.
                         self.produce_context_component(
-                            key_pool, sK, context_pages, batch, kv_head,
-                            tile + 1, first_tile, context_len,
-                            tma_atom_k, tma_key, context_barriers, empty_barriers,
+                            key_pool,
+                            sK,
+                            context_pages,
+                            batch,
+                            kv_head,
+                            tile + 1,
+                            first_tile,
+                            context_len,
+                            tma_atom_k,
+                            tma_key,
+                            context_barriers,
+                            empty_barriers,
                         )
                         self.produce_context_component(
-                            value_pool, sV, context_pages, batch, kv_head,
-                            tile, first_tile, context_len,
-                            tma_atom_v, tma_value, value_barriers, value_empty_barriers,
+                            value_pool,
+                            sV,
+                            context_pages,
+                            batch,
+                            kv_head,
+                            tile,
+                            first_tile,
+                            context_len,
+                            tma_atom_v,
+                            tma_value,
+                            value_barriers,
+                            value_empty_barriers,
                         )
                     # Drain only the final V; final K was issued above/prologue.
                     self.produce_context_component(
-                        value_pool, sV, context_pages, batch, kv_head,
-                        last_tile - 1, first_tile, context_len,
-                        tma_atom_v, tma_value, value_barriers, value_empty_barriers,
+                        value_pool,
+                        sV,
+                        context_pages,
+                        batch,
+                        kv_head,
+                        last_tile - 1,
+                        first_tile,
+                        context_len,
+                        tma_atom_v,
+                        tma_value,
+                        value_barriers,
+                        value_empty_barriers,
                     )
 
         if warp_idx < self.consumer_warps:
@@ -532,8 +594,15 @@ class _GRPagedDecode:
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive(empty_barriers)
                     row_rescale = self.context_softmax(
-                        q, scores, score_coordinates, row_max, row_sum,
-                        beam_begin, first_tile * self.tile_n, context_len, scale,
+                        q,
+                        scores,
+                        score_coordinates,
+                        row_max,
+                        row_sum,
+                        beam_begin,
+                        first_tile * self.tile_n,
+                        context_len,
+                        scale,
                     )
                     for r in cutlass.range_constexpr(num_rows):
                         for c in cutlass.range_constexpr(num_output_columns):
@@ -554,8 +623,12 @@ class _GRPagedDecode:
                         scores = self.issue_context_qk(
                             tiled_mma_qk, fragment_q, fragment_k, next_stage
                         )
-                        value_phase = ((context_tile - first_tile) // self.num_stages) % 2
-                        cute.arch.mbarrier_wait(value_barriers + read_stage, value_phase)
+                        value_phase = (
+                            (context_tile - first_tile) // self.num_stages
+                        ) % 2
+                        cute.arch.mbarrier_wait(
+                            value_barriers + read_stage, value_phase
+                        )
                         cute.arch.fence_view_async_shared()
                         self.issue_context_pv(
                             tiled_mma_pv, accum, fragment_p, fragment_v, read_stage
@@ -566,8 +639,15 @@ class _GRPagedDecode:
                         with cute.arch.elect_one():
                             cute.arch.mbarrier_arrive(empty_barriers + next_stage)
                         row_rescale = self.context_softmax(
-                            q, scores, score_coordinates, row_max, row_sum,
-                            beam_begin, next_tile * self.tile_n, context_len, scale,
+                            q,
+                            scores,
+                            score_coordinates,
+                            row_max,
+                            row_sum,
+                            beam_begin,
+                            next_tile * self.tile_n,
+                            context_len,
+                            scale,
                         )
                         # Softmax neither overwrites P_current nor touches O.
                         warpgroup.wait_group(0)
@@ -633,9 +713,9 @@ class _GRPagedDecode:
                                 page = cutlass.Int64(
                                     context_pages[batch, token // self.page_size]
                                 )
-                                slot = page * cutlass.Int64(self.page_size) + cutlass.Int64(
-                                    token % self.page_size
-                                )
+                                slot = page * cutlass.Int64(
+                                    self.page_size
+                                ) + cutlass.Int64(token % self.page_size)
                                 key_value = key_pool[slot, kv_head, dim]
                                 value_value = value_pool[slot, kv_head, dim]
                             sK[local_token, dim, 0] = key_value
@@ -689,12 +769,16 @@ class _GRPagedDecode:
                         old_weight = cute.math.exp2((row_max[r] - safe_max) * _LOG2_E)
                         tile_sum = cutlass.Float32(0.0)
                         for c in cutlass.range_constexpr(num_score_columns):
-                            weight = cute.math.exp2((scores_mn[r, c] - safe_max) * _LOG2_E)
+                            weight = cute.math.exp2(
+                                (scores_mn[r, c] - safe_max) * _LOG2_E
+                            )
                             scores_mn[r, c] = weight
                             tile_sum += weight
                         # Reduce only this tile; previous row_sum is already replicated.
                         for i in cutlass.range_constexpr(2):
-                            tile_sum += cute.arch.shuffle_sync_bfly(tile_sum, offset=1 << i)
+                            tile_sum += cute.arch.shuffle_sync_bfly(
+                                tile_sum, offset=1 << i
+                            )
                         row_sum[r] = row_sum[r] * old_weight + tile_sum
                         row_max[r] = new_max
                         for c in cutlass.range_constexpr(num_output_columns):
@@ -786,9 +870,16 @@ class _GRPagedDecode:
 
     @cute.jit
     def context_softmax(
-        self, q: cute.Tensor, scores: cute.Tensor, score_coordinates: cute.Tensor,
-        row_max: cute.Tensor, row_sum: cute.Tensor, beam_begin: cutlass.Int32,
-        context_begin: cutlass.Int32, context_len: cutlass.Int32, scale: cutlass.Float32,
+        self,
+        q: cute.Tensor,
+        scores: cute.Tensor,
+        score_coordinates: cute.Tensor,
+        row_max: cute.Tensor,
+        row_sum: cute.Tensor,
+        beam_begin: cutlass.Int32,
+        context_begin: cutlass.Int32,
+        context_len: cutlass.Int32,
+        scale: cutlass.Float32,
     ):
         scores_mn = layout_utils.reshape_acc_to_mn(scores)
         score_coordinates_mn = layout_utils.reshape_acc_to_mn(score_coordinates)
@@ -842,8 +933,11 @@ class _GRPagedDecode:
 
     @cute.jit
     def issue_context_qk(
-        self, tiled_mma: cute.TiledMma, fragment_q: cute.Tensor,
-        fragment_k: cute.Tensor, stage: cutlass.Int32,
+        self,
+        tiled_mma: cute.TiledMma,
+        fragment_q: cute.Tensor,
+        fragment_k: cute.Tensor,
+        stage: cutlass.Int32,
     ):
         scores = cute.make_rmem_tensor(
             tiled_mma.partition_shape_C((self.tile_m, self.tile_n)), cutlass.Float32
@@ -853,8 +947,11 @@ class _GRPagedDecode:
         atom.set(warpgroup.Field.ACCUMULATE, False)
         for k in cutlass.range_constexpr(cute.size(fragment_q, mode=[2])):
             cute.gemm(
-                atom, scores, fragment_q[None, None, k],
-                fragment_k[None, None, k, stage], scores,
+                atom,
+                scores,
+                fragment_q[None, None, k],
+                fragment_k[None, None, k, stage],
+                scores,
             )
             atom.set(warpgroup.Field.ACCUMULATE, True)
         warpgroup.commit_group()
@@ -862,25 +959,41 @@ class _GRPagedDecode:
 
     @cute.jit
     def issue_context_pv(
-        self, tiled_mma: cute.TiledMma, accum: cute.Tensor,
-        fragment_p: cute.Tensor, fragment_v: cute.Tensor, stage: cutlass.Int32,
+        self,
+        tiled_mma: cute.TiledMma,
+        accum: cute.Tensor,
+        fragment_p: cute.Tensor,
+        fragment_v: cute.Tensor,
+        stage: cutlass.Int32,
     ):
         warpgroup.fence()
         atom = cute.make_mma_atom(tiled_mma.op)
         atom.set(warpgroup.Field.ACCUMULATE, True)
         for k in cutlass.range_constexpr(cute.size(fragment_p, mode=[2])):
             cute.gemm(
-                atom, accum, fragment_p[None, None, k],
-                fragment_v[None, None, k, stage], accum,
+                atom,
+                accum,
+                fragment_p[None, None, k],
+                fragment_v[None, None, k, stage],
+                accum,
             )
         warpgroup.commit_group()
 
     @cute.jit
     def produce_context_component(
-        self, pool: cute.Tensor, sPool: cute.Tensor, context_pages: cute.Tensor,
-        batch: cutlass.Int32, kv_head: cutlass.Int32, tile: cutlass.Int32,
-        first_tile: cutlass.Int32, context_len: cutlass.Int32,
-        tma_atom, tma_tensor, full_barriers, empty_barriers,
+        self,
+        pool: cute.Tensor,
+        sPool: cute.Tensor,
+        context_pages: cute.Tensor,
+        batch: cutlass.Int32,
+        kv_head: cutlass.Int32,
+        tile: cutlass.Int32,
+        first_tile: cutlass.Int32,
+        context_len: cutlass.Int32,
+        tma_atom,
+        tma_tensor,
+        full_barriers,
+        empty_barriers,
     ):
         thread_idx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(thread_idx // 32)
@@ -901,17 +1014,23 @@ class _GRPagedDecode:
                     for half in cutlass.range_constexpr(self.head_dim // 64):
                         src = cute.local_tile(
                             tma_tensor[None, None, kv_head],
-                            (16, 64), (physical_page, half),
+                            (16, 64),
+                            (physical_page, half),
                         )
                         dst = cute.local_tile(
                             sPool[None, None, stage], (16, 64), (page_in_tile, half)
                         )
                         copy_dst, copy_src = cpasync.tma_partition(
-                            tma_atom, 0, cute.make_layout(1),
-                            cute.group_modes(dst, 0, 2), cute.group_modes(src, 0, 2),
+                            tma_atom,
+                            0,
+                            cute.make_layout(1),
+                            cute.group_modes(dst, 0, 2),
+                            cute.group_modes(src, 0, 2),
                         )
                         cute.copy(
-                            tma_atom, copy_src, copy_dst,
+                            tma_atom,
+                            copy_src,
+                            copy_dst,
                             tma_bar_ptr=full_barriers + stage,
                         )
                 with cute.arch.elect_one():
@@ -924,8 +1043,13 @@ class _GRPagedDecode:
                 cute.arch.mbarrier_wait(empty_barriers + stage, empty_phase)
             primitives.barrier_cta_sync(1, thread_count=128)
             self.copy_context_component_async(
-                pool, sPool[None, None, stage], context_pages,
-                batch, kv_head, context_begin, context_len,
+                pool,
+                sPool[None, None, stage],
+                context_pages,
+                batch,
+                kv_head,
+                context_begin,
+                context_len,
             )
             cute.arch.cp_async_wait_group(0)
             cute.arch.fence_view_async_shared()
@@ -936,17 +1060,24 @@ class _GRPagedDecode:
 
     @cute.jit
     def copy_context_component_async(
-        self, pool: cute.Tensor, sPool: cute.Tensor, context_pages: cute.Tensor,
-        batch: cutlass.Int32, kv_head: cutlass.Int32,
-        context_begin: cutlass.Int32, context_len: cutlass.Int32,
+        self,
+        pool: cute.Tensor,
+        sPool: cute.Tensor,
+        context_pages: cute.Tensor,
+        batch: cutlass.Int32,
+        kv_head: cutlass.Int32,
+        context_begin: cutlass.Int32,
+        context_len: cutlass.Int32,
     ):
         thread_idx, _, _ = cute.arch.thread_idx()
         copy_atom = cute.make_copy_atom(
             cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
-            cutlass.BFloat16, num_bits_per_copy=128,
+            cutlass.BFloat16,
+            num_bits_per_copy=128,
         )
         tiled_copy = cute.make_tiled_copy_tv(
-            copy_atom, cute.make_layout((16, 8), stride=(8, 1)),
+            copy_atom,
+            cute.make_layout((16, 8), stride=(8, 1)),
             cute.make_layout((1, 8)),
         )
         thread_copy = tiled_copy.get_slice(thread_idx % 128)
@@ -968,8 +1099,11 @@ class _GRPagedDecode:
                     src = cute.make_tensor(
                         cute.make_ptr(
                             cutlass.BFloat16,
-                            cute.domain_offset((slot, kv_head, dim), pool).iterator.toint(),
-                            cute.AddressSpace.gmem, assumed_align=16,
+                            cute.domain_offset(
+                                (slot, kv_head, dim), pool
+                            ).iterator.toint(),
+                            cute.AddressSpace.gmem,
+                            assumed_align=16,
                         ),
                         copy_dst[None, row, col].layout,
                     )
