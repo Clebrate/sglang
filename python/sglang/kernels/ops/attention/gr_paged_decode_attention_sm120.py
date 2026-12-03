@@ -42,12 +42,12 @@ def gr_paged_decode_attention(
         context_lens,
         history_lens,
     )
-    num_ctas = batch * q_heads * ((width + 31) // 32)
+    num_ctas = batch * q_heads * ((width + 63) // 64)
     target_ctas = int(
         torch.cuda.get_device_properties(q.device).multi_processor_count * _SPLIT_WAVES
     )
     needed_splits = max(1, (target_ctas + num_ctas - 1) // num_ctas)
-    # Keep at least eight N32 context tiles per split at full capacity.
+    # Keep at least 256 context tokens per split at full capacity.
     num_splits = min(
         16,
         1 << (needed_splits - 1).bit_length(),
@@ -136,9 +136,9 @@ class _GRPagedDecodeSm120:
         self.tma_kv = tma_kv
         self.combine_group_bits = (num_splits - 1).bit_length()
         self.combine_group_size = 1 << self.combine_group_bits
-        self.tile_m = 32
-        self.tile_n = 32
-        self.num_threads = 64
+        self.tile_m = 64
+        self.tile_n = 64
+        self.num_threads = 128
 
     @cute.jit
     def __call__(
@@ -156,16 +156,11 @@ class _GRPagedDecodeSm120:
         scale: cutlass.Float32,
         stream: cuda.CUstream,
     ):
-        # Explicit shared layouts: SW128 for D64/128 and SW64 for P's N32.
+        # Explicit shared layouts: SW128 for D64/128; P stays in registers.
         kv_atom = cute.make_composed_layout(
             cute.make_swizzle(3, 4, 3),
             0,
             cute.make_layout((8, 64), stride=(64, 1)),
-        )
-        p_atom = cute.make_composed_layout(
-            cute.make_swizzle(2, 4, 3),
-            0,
-            cute.make_layout((8, 32), stride=(32, 1)),
         )
         sQ_layout = cute.tile_to_shape(
             kv_atom, (self.tile_m, self.head_dim), order=(0, 1)
@@ -176,7 +171,6 @@ class _GRPagedDecodeSm120:
         sV_layout = cute.tile_to_shape(
             kv_atom, (self.tile_n, self.head_dim), order=(0, 1)
         )
-        sP_layout = cute.tile_to_shape(p_atom, (self.tile_m, self.tile_n), order=(0, 1))
         tma_atom_k, tma_key = None, None
         tma_atom_v, tma_value = None, None
         if cutlass.const_expr(self.tma_kv):
@@ -198,16 +192,16 @@ class _GRPagedDecodeSm120:
                 tma_layout,
                 (16, 64),
             )
-        # Two independent warp-MMA M tiles; a four-lane group owns each row.
+        # Four independent warp-MMA M tiles; a four-lane group owns each row.
         tiled_mma_qk = cute.make_tiled_mma(
             warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16)),
-            (2, 1, 1),
-            permutation_mnk=(32, 16, 16),
+            (4, 1, 1),
+            permutation_mnk=(64, 16, 16),
         )
         tiled_mma_pv = cute.make_tiled_mma(
             warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16)),
-            (2, 1, 1),
-            permutation_mnk=(32, 16, 16),
+            (4, 1, 1),
+            permutation_mnk=(64, 16, 16),
         )
 
         self.kernel(
@@ -225,7 +219,6 @@ class _GRPagedDecodeSm120:
             sQ_layout,
             sK_layout,
             sV_layout,
-            sP_layout,
             tiled_mma_qk,
             tiled_mma_pv,
             tma_atom_k,
@@ -265,7 +258,6 @@ class _GRPagedDecodeSm120:
         sQ_layout: cute.ComposedLayout,
         sK_layout: cute.ComposedLayout,
         sV_layout: cute.ComposedLayout,
-        sP_layout: cute.ComposedLayout,
         tiled_mma_qk: cute.TiledMma,
         tiled_mma_pv: cute.TiledMma,
         tma_atom_k,
@@ -294,13 +286,6 @@ class _GRPagedDecodeSm120:
             sV_layout.outer,
             byte_alignment=1024,
             swizzle=sV_layout.inner,
-        )
-
-        sP = allocator.allocate_tensor(
-            cutlass.BFloat16,
-            sP_layout.outer,
-            byte_alignment=1024,
-            swizzle=sP_layout.inner,
         )
 
         sVt = cute.make_tensor(
@@ -345,25 +330,27 @@ class _GRPagedDecodeSm120:
 
         cute.arch.sync_threads()
 
-        # Warp MMA takes register operands. Q stays resident; the K/P/V
+        # Warp MMA takes register operands. P stays resident; Q/K/V
         # register operands reuse K16 slice 0 on every reduction iteration.
         thr_mma_qk = tiled_mma_qk.get_slice(thread_idx)
         thr_mma_pv = tiled_mma_pv.get_slice(thread_idx)
         shared_q = thr_mma_qk.partition_A(sQ)
         shared_k = thr_mma_qk.partition_B(sK)
-        shared_p = thr_mma_pv.partition_A(sP)
         shared_v = thr_mma_pv.partition_B(sVt)
         fragment_q = thr_mma_qk.make_fragment_A(shared_q)
         fragment_k = thr_mma_qk.make_fragment_B(shared_k)
-        fragment_p = thr_mma_pv.make_fragment_A(shared_p)
         fragment_v = thr_mma_pv.make_fragment_B(shared_v)
-        smem_copy = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16)
-        cute.copy(smem_copy, shared_q, fragment_q)
+        smem_atom_q = cute.make_copy_atom(
+            warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.BFloat16
+        )
         smem_atom_k = cute.make_copy_atom(
             warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.BFloat16
         )
         smem_atom_v = cute.make_copy_atom(
             warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4), cutlass.BFloat16
+        )
+        smem_copy_q = cute.make_tiled_copy_A(smem_atom_q, tiled_mma_qk).get_slice(
+            thread_idx
         )
         smem_copy_k = cute.make_tiled_copy_B(smem_atom_k, tiled_mma_qk).get_slice(
             thread_idx
@@ -371,8 +358,10 @@ class _GRPagedDecodeSm120:
         smem_copy_v = cute.make_tiled_copy_B(smem_atom_v, tiled_mma_pv).get_slice(
             thread_idx
         )
+        shared_q_copy = smem_copy_q.partition_S(sQ)
         shared_k_copy = smem_copy_k.partition_S(sK)
         shared_v_copy = smem_copy_v.partition_S(sVt)
+        fragment_q_copy = smem_copy_q.retile(fragment_q)
         fragment_k_copy = smem_copy_k.retile(fragment_k)
         fragment_v_copy = smem_copy_v.retile(fragment_v)
 
@@ -383,6 +372,8 @@ class _GRPagedDecodeSm120:
             cute.make_identity_tensor((self.tile_m, self.head_dim))
         )
         scores = cute.make_rmem_tensor(score_coordinates.shape, cutlass.Float32)
+        rP = cute.make_rmem_tensor(score_coordinates.shape, cutlass.BFloat16)
+        p_mma = layout_utils.reshape_acc_to_frgA(rP)
         accum = cute.make_rmem_tensor(output_coordinates.shape, cutlass.Float32)
         accum.fill(0.0)
         scores_mn = layout_utils.reshape_acc_to_mn(scores)
@@ -450,6 +441,11 @@ class _GRPagedDecodeSm120:
             scores.fill(0.0)
             for k in cutlass.range_constexpr(cute.size(shared_q, mode=[2])):
                 cute.copy(
+                    smem_copy_q,
+                    shared_q_copy[None, None, k],
+                    fragment_q_copy[None, None, 0],
+                )
+                cute.copy(
                     smem_copy_k,
                     shared_k_copy[None, None, k],
                     fragment_k_copy[None, None, 0],
@@ -457,7 +453,7 @@ class _GRPagedDecodeSm120:
                 cute.gemm(
                     tiled_mma_qk,
                     scores,
-                    fragment_q[None, None, k],
+                    fragment_q[None, None, 0],
                     fragment_k[None, None, 0],
                     scores,
                 )
@@ -485,8 +481,7 @@ class _GRPagedDecodeSm120:
                 tile_sum = cutlass.Float32(0.0)
                 for c in cutlass.range_constexpr(num_score_columns):
                     weight = cute.math.exp2((scores_mn[r, c] - safe_max) * _LOG2_E)
-                    column = score_coordinates_mn[r, c][1]
-                    sP[local_beam, column] = cutlass.BFloat16(weight)
+                    scores_mn[r, c] = weight
                     tile_sum += weight
                 # Reduce only this tile; previous row_sum is already replicated.
                 for i in cutlass.range_constexpr(2):
@@ -496,9 +491,8 @@ class _GRPagedDecodeSm120:
                 for c in cutlass.range_constexpr(num_output_columns):
                     accum_mn[r, c] = accum_mn[r, c] * old_weight
 
-            cute.arch.sync_threads()
-            for k in cutlass.range_constexpr(cute.size(shared_p, mode=[2])):
-                cute.copy(smem_copy, shared_p[None, None, k], fragment_p[None, None, 0])
+            rP.store(scores.load().to(cutlass.BFloat16))
+            for k in cutlass.range_constexpr(cute.size(p_mma, mode=[2])):
                 cute.copy(
                     smem_copy_v,
                     shared_v_copy[None, None, k],
@@ -507,7 +501,7 @@ class _GRPagedDecodeSm120:
                 cute.gemm(
                     tiled_mma_pv,
                     accum,
-                    fragment_p[None, None, 0],
+                    p_mma[None, None, k],
                     fragment_v[None, None, 0],
                     accum,
                 )
