@@ -643,6 +643,33 @@ class TestReplayAttnMetadataWiring(CustomTestCase):
 
     KEY = (2, "TARGET_VERIFY", "TARGET_VERIFY")
 
+    def test_replay_view_preserves_current_gr_metadata(self):
+        batch = mock.Mock(
+            forward_mode=mod.ForwardMode.DECODE,
+            seq_lens_sum=None,
+            seq_lens_cpu=None,
+            lora_ids=None,
+        )
+        buffers = mock.MagicMock()
+        buffers.mamba_track_indices = None
+        for metadata in (object(), object(), None):
+            batch.gr_paged_metadata = metadata
+            with mock.patch.object(
+                mod.DpPaddingMode, "get_default_mode_in_cuda_graph", return_value=None
+            ):
+                view = mod.build_replay_fb_view(
+                    batch,
+                    buffers,
+                    bs=8,
+                    raw_bs=5,
+                    num_tokens=8,
+                    global_num_tokens_cpu=None,
+                    seq_len_fill_value=1,
+                    capture_forward_mode=mod.ForwardMode.DECODE,
+                    is_encoder_decoder=False,
+                )
+            self.assertIs(view.gr_paged_metadata, metadata)
+
     def _replay(
         self, glue, *, raw_bs=2, bs=2, skip=True, staged=False, padded_glue=False
     ):

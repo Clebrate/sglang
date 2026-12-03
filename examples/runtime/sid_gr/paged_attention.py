@@ -28,7 +28,7 @@ class SIDPagedAttentionBackend(GRPagedAttentionBackend):
         # Fail at startup if the explicitly requested reference kernel is absent.
         load_gr_kernel()
 
-    def _prefill_attention(self, q, key_pool, value_pool, meta, scale):
+    def _prefill_attention(self, q, key_pool, value_pool, meta, scale, out=None):
         locations = _context_locations(
             meta.context_pages, meta.context_len, self.page_size
         )
@@ -55,7 +55,11 @@ class SIDPagedAttentionBackend(GRPagedAttentionBackend):
                 is_causal=meta.prefix_len == 0,
                 scale=scale,
             )
-        return output.squeeze(0).transpose(0, 1)
+        output = output.squeeze(0).transpose(0, 1)
+        if out is not None:
+            out.copy_(output)
+            return out
+        return output
 
     def _decode_attention(self, q, key_pool, value_pool, meta, scale):
         width, heads, dim = q.shape

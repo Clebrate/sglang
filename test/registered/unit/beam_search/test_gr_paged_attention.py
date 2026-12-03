@@ -1,6 +1,7 @@
 """Paged addressing, offset causality, ancestry isolation and local-head TP."""
 
 import unittest
+from dataclasses import replace
 from math import gcd
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,7 +15,8 @@ from sglang.kernels.ops.attention.flash_attention_v4 import (
 from sglang.kernels.ops.attention.gr_paged_decode_attention import (
     gr_paged_decode_attention,
 )
-from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata
+from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata, GRPagedKVState
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.gr_paged_backend import (
     GRPagedAttentionBackend,
     _torch_attention,
@@ -134,6 +136,17 @@ def cute_decode_attention(q, key_pool, value_pool, metadata, scale):
     ).squeeze(0)
 
 
+def graph_backend(device="cpu", max_context_len=64):
+    backend = GRPagedAttentionBackend.__new__(GRPagedAttentionBackend)
+    backend.page_size = 16
+    backend.req_to_token_pool = SimpleNamespace(
+        req_to_token=torch.zeros(8, max_context_len, dtype=torch.int64, device=device),
+        max_context_len=max_context_len,
+    )
+    backend.init_cuda_graph_state(8, 8)
+    return backend
+
+
 class TestGRPagedAttention(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(17)
@@ -243,7 +256,7 @@ class TestGRPagedAttention(unittest.TestCase):
         )
         # Keep this CPU test focused on the fused writer's KV ownership.
         backend._prefill_attention = Mock(
-            side_effect=lambda q, k, v, meta, scale: torch_prefill_attention(
+            side_effect=lambda q, k, v, meta, scale, out=None: torch_prefill_attention(
                 q,
                 k,
                 v,
@@ -278,14 +291,16 @@ class TestGRPagedAttention(unittest.TestCase):
         for tp in (1, 2, 4):
             for disable_overlap in (False, True):
                 for prefill_graph in ("disabled", "breakable"):
-                    validate_gr_paged_configuration(
-                        {
-                            **base,
-                            "tp_size": tp,
-                            "disable_overlap_schedule": disable_overlap,
-                            "cuda_graph_backend_prefill": prefill_graph,
-                        }
-                    )
+                    for decode_graph in ("disabled", "full"):
+                        validate_gr_paged_configuration(
+                            {
+                                **base,
+                                "tp_size": tp,
+                                "disable_overlap_schedule": disable_overlap,
+                                "cuda_graph_backend_prefill": prefill_graph,
+                                "cuda_graph_backend_decode": decode_graph,
+                            }
+                        )
         for key, value in dict(
             enable_gr=False,
             page_size=0,
@@ -297,12 +312,98 @@ class TestGRPagedAttention(unittest.TestCase):
             enable_lora=True,
             chunked_prefill_size=256,
             decode_attention_backend="flashinfer",
-            cuda_graph_backend_decode="full",
+            cuda_graph_backend_decode="breakable",
             cuda_graph_backend_prefill="full",
             quantization="fp8",
         ).items():
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validate_gr_paged_configuration({**base, key: value})
+
+
+class TestGRPagedGraphMetadata(unittest.TestCase):
+    def test_replay_refreshes_pages_ancestry_and_lengths_at_fixed_addresses(self):
+        backend = graph_backend()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, batch_size=8, gr_paged_metadata=None
+        )
+        backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        captured = backend.forward_metadata
+        pointers = [tensor.data_ptr() for tensor in captured.decode_views]
+        length_pointers = (
+            backend.context_lens.data_ptr(),
+            backend.history_lens.data_ptr(),
+        )
+        self.assertEqual((captured.beam_width, captured.page_size), (8, 16))
+
+        # Long -> short -> long covers stale pages and ancestry from prior requests.
+        for context_len, width, steps in ((35, 5, 3), (1, 2, 1), (49, 3, 2)):
+            with self.subTest(context=context_len, width=width, history=steps):
+                context = torch.zeros(context_len, 1, 2)
+                beam = torch.zeros(steps, width, 1, 2)
+                ancestry = torch.arange(width)[:, None].expand(width, steps).clone()
+                ancestry[:, 0] = 0
+                _, _, meta = layout(context, context, beam, beam, 16, ancestry)
+                batch.gr_paged_metadata = meta
+                backend.init_forward_metadata_out_graph(batch)
+                self.assertIs(backend.forward_metadata, captured)
+                self.assertEqual(
+                    [tensor.data_ptr() for tensor in captured.decode_views], pointers
+                )
+                self.assertEqual(
+                    (backend.context_lens.data_ptr(), backend.history_lens.data_ptr()),
+                    length_pointers,
+                )
+                self.assertEqual(backend.context_lens.tolist(), [context_len])
+                self.assertEqual(backend.history_lens.tolist(), [steps])
+                context_pages, beam_pages, ancestors = captured.decode_views
+                torch.testing.assert_close(
+                    context_pages[0, : meta.context_pages.numel()],
+                    meta.context_pages,
+                    check_dtype=False,
+                )
+                torch.testing.assert_close(
+                    beam_pages[0, :steps, : meta.beam_pages.shape[1]],
+                    meta.beam_pages[:steps],
+                    check_dtype=False,
+                )
+                torch.testing.assert_close(
+                    ancestors[0, :width, :steps], ancestry, check_dtype=False
+                )
+                self.assertEqual(torch.count_nonzero(ancestors[0, width:, :steps]), 0)
+
+    def test_missing_runtime_metadata_is_not_treated_as_a_dummy(self):
+        backend = graph_backend()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, batch_size=8, gr_paged_metadata=None
+        )
+        backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        with self.assertRaises(ValueError):
+            backend.init_forward_metadata_out_graph(batch)
+
+    def test_dummy_warmup_initializes_metadata_before_graph_state_exists(self):
+        backend = GRPagedAttentionBackend.__new__(GRPagedAttentionBackend)
+        backend.page_size = 16
+        backend.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.zeros(8, 64, dtype=torch.int64), max_context_len=64
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, batch_size=4, gr_paged_metadata=None
+        )
+        backend.init_dummy_forward_metadata(batch)
+        self.assertEqual(backend.forward_metadata.beam_width, 4)
+        self.assertGreater(backend.context_lens.item(), 0)
+        self.assertEqual(backend.history_lens.item(), 0)
+
+    def test_decode_metadata_read_end_uses_explicit_selection_fence(self):
+        backend = graph_backend()
+        self.assertTrue(backend.requires_eager_metadata)
+        self.assertEqual(backend.get_cuda_graph_seq_len_fill_value(), 1)
+        self.assertIs(
+            backend.shared_read_ends(ForwardMode.DECODE), SharedReadEnds.IN_REPLAY
+        )
+        self.assertEqual(
+            backend.shared_read_ends(ForwardMode.EXTEND), SharedReadEnds.UNKNOWN
+        )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "FA4 prefill requires CUDA")
@@ -427,6 +528,28 @@ class TestFA4GRPagedPrefillAttention(unittest.TestCase):
                         torch.testing.assert_close(
                             actual, dense, atol=0.002, rtol=0.008
                         )
+                        if page_size == 16:
+                            # Breakable Graph supplies a stable output slice;
+                            # FA4 must write it directly and leave padding alone.
+                            storage = q.new_full(
+                                (len(q) + 2, q.shape[1] * dim), torch.nan
+                            )
+                            batch._attn_output = storage[: len(q)]
+                            direct = backend.forward_extend(
+                                q.flatten(1),
+                                None,
+                                None,
+                                layer,
+                                batch,
+                                save_kv_cache=False,
+                            )
+                            self.assertEqual(
+                                direct.data_ptr(), batch._attn_output.data_ptr()
+                            )
+                            torch.testing.assert_close(
+                                direct.reshape_as(q), actual, atol=0, rtol=0
+                            )
+                            self.assertTrue(torch.isnan(storage[len(q) :]).all().item())
                         backend.token_to_kv_pool.set_kv_buffer.assert_not_called()
 
     @torch.inference_mode()
@@ -507,6 +630,193 @@ class TestFA4GRPagedPrefillAttention(unittest.TestCase):
 class TestCuTeGRPagedAttention(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(17)
+
+    def test_decode_preparation_waits_for_ancestry_producer(self):
+        schedule, forward = torch.cuda.Stream(), torch.cuda.Stream()
+        with torch.cuda.stream(schedule):
+            state = GRPagedKVState(17, 4, 4, 16)
+            allocator = SimpleNamespace(
+                page_size=16,
+                device="cuda",
+                alloc=lambda size: torch.arange(16, 16 + size, device="cuda"),
+            )
+            state.reserve(allocator)
+            context = torch.arange(128, 145, device="cuda")
+            parents = torch.tensor([2, 2, 0, 1], device="cuda")
+            first = state.prepare_decode(context)
+        forward.wait_stream(schedule)
+        with torch.cuda.stream(forward):
+            torch.cuda._sleep(20_000_000)
+            state.advance(parents)
+            state.record_selection_ready()
+        with torch.cuda.stream(schedule):
+            second = state.prepare_decode(context)
+        schedule.synchronize()
+        torch.testing.assert_close(
+            second.topk_indices.cpu(), torch.tensor([[2, 0], [2, 1], [0, 2], [1, 3]])
+        )
+        torch.testing.assert_close(first.topk_indices.cpu(), torch.arange(4)[:, None])
+        with torch.cuda.stream(schedule):
+            state.release(lambda _: None)
+
+    def test_final_selection_release_drains_both_streams(self):
+        for depth in (1, 3):
+            with self.subTest(output_len=depth):
+                schedule, forward = torch.cuda.Stream(), torch.cuda.Stream()
+                with torch.cuda.stream(schedule):
+                    state = GRPagedKVState(17, 4, depth, 16)
+                    state.reserve(
+                        SimpleNamespace(
+                            page_size=16,
+                            device="cuda",
+                            alloc=lambda size: torch.arange(
+                                16, 16 + size, device="cuda"
+                            ),
+                        )
+                    )
+                    forward_done, metadata_done = torch.cuda.Event(), torch.cuda.Event()
+                forward.wait_stream(schedule)
+                with torch.cuda.stream(forward):
+                    # A final selection does not call advance().
+                    torch.cuda._sleep(80_000_000)
+                    forward_done.record()
+                    state.record_selection_ready()
+                with torch.cuda.stream(schedule):
+                    torch.cuda._sleep(10_000_000)
+                    metadata_done.record()
+                    free = Mock()
+                    state.release(free)
+                self.assertTrue(forward_done.query())
+                self.assertTrue(metadata_done.query())
+                self.assertEqual(free.call_count, int(depth > 1))
+                self.assertIsNone(state._selection_ready)
+
+    def test_context_checkpoint_waits_for_current_decode_reader(self):
+        from sglang.srt.mem_cache.common import checkpoint_kv_cache
+
+        schedule, forward = torch.cuda.Stream(), torch.cuda.Stream()
+        with torch.cuda.stream(schedule):
+            state = GRPagedKVState(64, 4, 1, 16)
+            state.reserve(SimpleNamespace(page_size=16, device="cuda"))
+            context = torch.ones(64, device="cuda")
+            observed = torch.empty((), device="cuda")
+            torch.sum(context, dim=0, out=observed)
+        forward.wait_stream(schedule)
+        with torch.cuda.stream(forward):
+            torch.cuda._sleep(20_000_000)
+            torch.sum(context, dim=0, out=observed)
+            state.record_selection_ready()
+        req = SimpleNamespace(
+            finished=lambda: False,
+            skip_radix_cache_insert=False,
+            beam_group=SimpleNamespace(gr_paged_kv=state),
+            extend_end=64,
+        )
+        cache = SimpleNamespace(
+            supports_prefix_sharing=lambda: True,
+            checkpoint=lambda req, *, up_to: context.zero_(),
+        )
+        with torch.cuda.stream(schedule):
+            checkpoint_kv_cache(req, cache)
+        schedule.synchronize()
+        self.assertEqual(observed.item(), 64)
+        self.assertEqual(context.sum().item(), 0)
+        self.assertEqual(req.prefix_len, 64)
+        with torch.cuda.stream(schedule):
+            state.release(lambda _: None)
+
+    def test_graph_replay_uses_current_request_pages_and_history(self):
+        backend = graph_backend("cuda", max_context_len=512)
+        dim, heads, capture_width, page_size = 64, 4, 8, 16
+        scale = dim**-0.5
+        key_pool = torch.full(
+            (4096, 1, dim), torch.nan, dtype=torch.bfloat16, device="cuda"
+        )
+        value_pool = torch.full_like(key_pool, torch.nan)
+        query_storage = torch.zeros(
+            1, capture_width, heads, dim, dtype=key_pool.dtype, device="cuda"
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=capture_width,
+            gr_paged_metadata=None,
+        )
+        graphs, outputs = {}, {}
+
+        for request, (context_len, width, steps) in enumerate(
+            ((35, 5, 3), (257, 3, 2), (17, 5, 1), (49, 2, 3))
+        ):
+            with self.subTest(context=context_len, width=width, history=steps):
+                bucket = 8 if width > 4 else 4
+                batch.batch_size = bucket
+                if bucket not in graphs:
+                    backend.init_forward_metadata_out_graph(batch, in_capture=True)
+                query = query_storage[:, :bucket]
+                q = torch.randn(width, heads, dim).bfloat16()
+                context_k = torch.randn(context_len, 1, dim).bfloat16()
+                context_v = torch.randn_like(context_k)
+                beam_k = torch.randn(steps, width, 1, dim).bfloat16()
+                beam_v = torch.randn_like(beam_k)
+                ancestry = torch.randint(width, (width, steps))
+                ancestry[:, -1] = torch.arange(width)
+                key, value, meta = layout(
+                    context_k, context_v, beam_k, beam_v, page_size, ancestry
+                )
+                expected = torch.empty_like(q)
+                for beam in range(width):
+                    indices = torch.arange(steps), ancestry[beam]
+                    expected[beam : beam + 1] = dense_attention(
+                        q[beam : beam + 1],
+                        torch.cat((context_k, beam_k[indices])),
+                        torch.cat((context_v, beam_v[indices])),
+                        scale,
+                    )
+
+                # Each request occupies different physical pages in the same pool.
+                offset = request * 32
+                meta = replace(
+                    meta,
+                    context_locs=meta.context_locs.cuda() + offset * page_size,
+                    context_pages=meta.context_pages.cuda() + offset,
+                    beam_pages=meta.beam_pages.cuda() + offset,
+                    topk_indices=meta.topk_indices.cuda(),
+                    out_cache_loc=meta.out_cache_loc.cuda() + offset * page_size,
+                )
+                begin = offset * page_size
+                key_pool.fill_(torch.nan)
+                value_pool.fill_(torch.nan)
+                key_pool[begin : begin + key.shape[0]].copy_(key)
+                value_pool[begin : begin + value.shape[0]].copy_(value)
+                query.zero_()
+                query[0, :width].copy_(q)
+                batch.gr_paged_metadata = meta
+                backend.init_forward_metadata_out_graph(batch)
+                captured = backend.forward_metadata
+
+                if bucket not in graphs:
+                    # Compile on a side stream before recording the stable inputs.
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(stream):
+                        backend._decode_attention(
+                            query, key_pool, value_pool, captured, scale
+                        )
+                    torch.cuda.current_stream().wait_stream(stream)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        output = backend._decode_attention(
+                            query, key_pool, value_pool, captured, scale
+                        )
+                    graphs[bucket], outputs[bucket] = graph, output
+                graphs[bucket].replay()
+                actual = outputs[bucket][0, :width].cpu()
+                self.assertTrue(torch.isfinite(actual).all().item())
+                torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.008)
+                eager = cute_decode_attention(
+                    query[0, :width], key_pool, value_pool, meta, scale
+                )
+                torch.testing.assert_close(actual, eager.cpu(), atol=0.002, rtol=0.008)
+        self.assertEqual(len(graphs), 2)
 
     def test_shared_parent_without_sibling_or_padding_visibility(self):
         for dim in (64, 128):

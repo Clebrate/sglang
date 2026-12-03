@@ -101,7 +101,9 @@ def gr_paged_decode_attention(
             cute_tensors = [
                 from_dlpack(
                     t.detach(),
-                    assumed_align=16 if tma_kv and i in (1, 2) else t.element_size(),
+                    assumed_align=(
+                        16 if (tma_kv and i in (1, 2)) or i == 8 else t.element_size()
+                    ),
                     use_32bit_stride=False,
                     enable_tvm_ffi=True,
                 )
@@ -864,9 +866,31 @@ class _GRPagedDecode:
                         if quad_lane == 0:
                             partials[batch, beam, head, split, 0] = row_max[r]
                             partials[batch, beam, head, split, 1] = row_sum[r]
-                        for c in cutlass.range_constexpr(num_output_columns):
-                            dim = output_coordinates_mn[r, c][1]
-                            partials[batch, beam, head, split, dim + 2] = accum_mn[r, c]
+                        store_atom = cute.make_copy_atom(
+                            cute.nvgpu.CopyUniversalOp(),
+                            cutlass.Float32,
+                            num_bits_per_copy=64,
+                        )
+                        for c in cutlass.range_constexpr(num_output_columns // 2):
+                            column = c * 2
+                            dim = output_coordinates_mn[r, column][1]
+                            # WGMMA gives this lane adjacent FP32 accumulator pairs.
+                            src = cute.make_tensor(
+                                cute.domain_offset((r, column), accum_mn).iterator,
+                                cute.make_layout((2,), stride=(1,)),
+                            )
+                            dst = cute.make_tensor(
+                                cute.make_ptr(
+                                    cutlass.Float32,
+                                    cute.domain_offset(
+                                        (batch, beam, head, split, dim + 2), partials
+                                    ).iterator.toint(),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=8,
+                                ),
+                                cute.make_layout((2,), stride=(1,)),
+                            )
+                            cute.copy(store_atom, src, dst)
 
     @cute.jit
     def context_softmax(

@@ -6,7 +6,7 @@ Context plus selected ancestry is one softmax domain during decode.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import gcd
 from typing import TYPE_CHECKING
 
@@ -16,10 +16,13 @@ from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_with_kvca
 from sglang.kernels.ops.attention.gr_paged_decode_attention import (
     gr_paged_decode_attention,
 )
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata
@@ -34,6 +37,14 @@ class _PrefillMetadata:
     block_table: torch.Tensor
     cache_seqlens: torch.Tensor
     cu_seqlens_q: torch.Tensor
+
+
+@dataclass
+class _DecodeMetadata:
+    page_size: int
+    beam_width: int
+    decode_views: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    decode_workspace: dict = field(default_factory=dict)
 
 
 def _context_locations(pages, length, page_size):
@@ -115,11 +126,12 @@ def validate_gr_paged_configuration(config):
         "enable_gr": True,
         "attention_backend": "gr_paged",
         "chunked_prefill_size": -1,
-        "cuda_graph_backend_decode": "disabled",
     }
     for name, expected in required.items():
         if config.get(name) != expected:
             raise ValueError(f"gr_paged requires {name}={expected!r}")
+    if config.get("cuda_graph_backend_decode") not in ("disabled", "full"):
+        raise ValueError("gr_paged requires decode Graph disabled or full")
     if config.get("cuda_graph_backend_prefill") not in ("disabled", "breakable"):
         raise ValueError("gr_paged requires prefill Graph disabled or breakable")
     if config.get("tp_size", 1) not in (1, 2, 4):
@@ -155,6 +167,8 @@ def validate_gr_paged_configuration(config):
 class GRPagedAttentionBackend(AttentionBackend):
     """Ordinary SGLang backend; owns compute scratch, never KV allocations."""
 
+    _cuda_graph_metadata = None
+
     def __init__(self, runner):
         super().__init__()
         config = runner.server_args.resolved_dict()
@@ -176,6 +190,101 @@ class GRPagedAttentionBackend(AttentionBackend):
         if self.token_to_kv_pool.page_size != self.page_size:
             raise ValueError("gr_paged backend and KV pool page sizes must agree")
         torch.backends.cuda.matmul.allow_tf32 = False
+
+    @property
+    def requires_eager_metadata(self):
+        return True
+
+    def shared_read_ends(self, forward_mode):
+        # Native graph inputs are snapshots. GR state fences ancestry reads,
+        # context checkpointing and retirement after the later beam selection.
+        if forward_mode.is_decode():
+            return SharedReadEnds.IN_REPLAY
+        return SharedReadEnds.UNKNOWN
+
+    def get_cuda_graph_seq_len_fill_value(self):
+        return 1
+
+    def init_cuda_graph_state(self, max_bs, max_num_tokens):
+        capacity = self.req_to_token_pool.max_context_len
+        device = self.req_to_token_pool.req_to_token.device
+        # All captured row buckets share these buffers. Only their views differ.
+        self._cuda_graph_pages = torch.zeros(
+            (1, (capacity + self.page_size - 1) // self.page_size),
+            dtype=torch.int64,
+            device=device,
+        )
+        self._cuda_graph_beam_pages = torch.zeros(
+            (1, capacity, (max_bs + self.page_size - 1) // self.page_size),
+            dtype=torch.int64,
+            device=device,
+        )
+        self._cuda_graph_ancestors = torch.zeros(
+            (1, capacity, max_bs), dtype=torch.int64, device=device
+        ).transpose(1, 2)
+        self._cuda_graph_lengths = torch.ones(2, dtype=torch.int32, device=device)
+        self._cuda_graph_metadata = {}
+
+    def init_dummy_forward_metadata(self, batch):
+        if self._cuda_graph_metadata is None:
+            self.init_cuda_graph_state(batch.batch_size, batch.batch_size)
+        self.init_forward_metadata_out_graph(batch, in_capture=True)
+
+    def init_forward_metadata_out_graph(self, batch, in_capture=False):
+        if not batch.forward_mode.is_decode():
+            return self.init_forward_metadata(batch)
+        bs = batch.batch_size
+        metadata = self._cuda_graph_metadata
+        if bs > self._cuda_graph_ancestors.shape[1]:
+            raise ValueError("GR beam width exceeds the decode graph capacity")
+        if bs not in metadata:
+            metadata[bs] = _DecodeMetadata(
+                page_size=self.page_size,
+                beam_width=bs,
+                decode_views=(
+                    self._cuda_graph_pages,
+                    self._cuda_graph_beam_pages[
+                        :, :, : (bs + self.page_size - 1) // self.page_size
+                    ],
+                    self._cuda_graph_ancestors[:, :bs],
+                ),
+            )
+        if in_capture:
+            self._cuda_graph_lengths.fill_(1)
+            self._cuda_graph_lengths[1] = 0
+            self._cuda_graph_pages[0, 0] = 0
+            self._cuda_graph_beam_pages[0, 0, 0] = 0
+            self._cuda_graph_ancestors[0, :bs, 0].zero_()
+        else:
+            meta = batch.gr_paged_metadata
+            if meta is None or meta.page_size != self.page_size:
+                raise ValueError("gr_paged decode requires matching GR page metadata")
+            history_len = meta.step + 1
+            width = meta.beam_width
+            pages, beam_pages, ancestors = metadata[bs].decode_views
+            if (
+                width > bs
+                or history_len > ancestors.shape[2]
+                or meta.context_len > self.req_to_token_pool.max_context_len
+            ):
+                raise ValueError("GR metadata exceeds the decode graph capacity")
+            pages[0, : meta.context_pages.numel()].copy_(meta.context_pages)
+            beam_pages[0, :history_len, : meta.beam_pages.shape[1]].copy_(
+                meta.beam_pages[:history_len]
+            )
+            ancestors[0, :width, :history_len].copy_(meta.topk_indices)
+            if width < bs:
+                ancestors[0, width:, :history_len].zero_()
+            pin = is_pin_memory_available(pages.device)
+            self._cuda_graph_lengths.copy_(
+                torch.tensor(
+                    [meta.context_len, history_len], dtype=torch.int32, pin_memory=pin
+                ),
+                non_blocking=pin,
+            )
+        self.forward_metadata = metadata[bs]
+        self.context_lens = self._cuda_graph_lengths[:1]
+        self.history_lens = self._cuda_graph_lengths[1:]
 
     def init_forward_metadata(self, batch):
         if batch.forward_mode.is_decode():
@@ -226,7 +335,7 @@ class GRPagedAttentionBackend(AttentionBackend):
                 ),
             )
         elif not batch.forward_mode.is_idle():
-            raise ValueError("gr_paged supports eager prefill and decode only")
+            raise ValueError("gr_paged supports prefill and decode only")
 
     def _write_kv(self, k, v, layer, batch, save_kv_cache):
         if layer.is_cross_attention or layer.logit_cap or layer.sliding_window_size > 0:
@@ -244,12 +353,15 @@ class GRPagedAttentionBackend(AttentionBackend):
         self._write_kv(k, v, layer, batch, save_kv_cache)
         key_pool, value_pool = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
         query = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+        out = getattr(batch, "_attn_output", None)
+        if out is not None:
+            out = out.view(-1, layer.tp_q_head_num, layer.head_dim)
         output = self._prefill_attention(
-            query, key_pool, value_pool, self.forward_metadata, layer.scaling
+            query, key_pool, value_pool, self.forward_metadata, layer.scaling, out=out
         )
         return output.reshape(q.shape[0], -1)
 
-    def _prefill_attention(self, q, key_pool, value_pool, meta, scale):
+    def _prefill_attention(self, q, key_pool, value_pool, meta, scale, out=None):
         kv_heads, head_dim = key_pool.shape[-2:]
         page_size = meta.prefill_page_size
         return flash_attn_with_kvcache(
@@ -264,6 +376,7 @@ class GRPagedAttentionBackend(AttentionBackend):
             causal=True,
             num_splits=0,
             return_softmax_lse=False,
+            out=out,
         )
 
     def forward_decode(self, q, k, v, layer, batch, save_kv_cache=True, **kwargs):

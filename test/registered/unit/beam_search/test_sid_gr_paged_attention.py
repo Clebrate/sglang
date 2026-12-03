@@ -67,6 +67,34 @@ class TestSIDPagedAttention(unittest.TestCase):
             )
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+        backend = self.backend()
+        backend.forward_metadata = meta
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_kv_buffer=lambda layer_id: (key, value)
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=4,
+            head_dim=8,
+            scaling=8**-0.5,
+            is_cross_attention=False,
+            logit_cap=0,
+            sliding_window_size=-1,
+        )
+        for out in (None, torch.empty_like(q.flatten(1))):
+            with self.subTest(output_buffer=out is not None):
+                batch = SimpleNamespace()
+                if out is not None:
+                    batch._attn_output = out
+                result = backend.forward_extend(
+                    q.flatten(1), None, None, layer, batch, save_kv_cache=False
+                )
+                torch.testing.assert_close(
+                    result.reshape_as(q), expected, atol=0, rtol=0
+                )
+                if out is not None:
+                    self.assertEqual(result.data_ptr(), out.data_ptr())
+
     def test_cached_suffix_has_absolute_causal_positions(self):
         # Query at absolute position 3 sees four values, never the future 1000.
         q = torch.zeros(2, 4, 2)

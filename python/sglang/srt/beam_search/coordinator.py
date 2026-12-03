@@ -394,10 +394,14 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # Prefill-terminated (max_new_tokens == 1): no spawn, but the relay
             # slot still needs a token so an overshoot step has a valid input.
             self._stash_next_tokens([req.kv.req_pool_idx], next_tokens[:1])
+            if group.gr_paged_kv is not None:
+                group.gr_paged_kv.record_selection_ready()
             return
         self._spawn_member_rows(group, req)
         req.output_ids.append(0)  # length placeholder; DAG owns history
         self._stash_next_tokens(group.all_rows, next_tokens)
+        if group.gr_paged_kv is not None:
+            group.gr_paged_kv.record_selection_ready()
 
     def commit_prefill(self, req: Req, up_to_tick: Optional[int] = None) -> None:
         """Deferred half of the leader's prefill tick: fold the staged selection
@@ -556,6 +560,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # have no host state.
             group.leader.output_ids.append(0)
         self._stash_next_tokens(rows, next_tokens)
+        if group.gr_paged_kv is not None:
+            group.gr_paged_kv.record_selection_ready()
 
     def _reclaim_orphans(
         self, group: BeamGroup, up_to_tick: Optional[int] = None

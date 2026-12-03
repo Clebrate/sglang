@@ -71,6 +71,9 @@ class GRPagedKVState:
     _prepared_topk_indices: torch.Tensor | None = field(
         default=None, init=False, repr=False
     )
+    _selection_ready: torch.cuda.Event | None = field(
+        default=None, init=False, repr=False
+    )
 
     def __post_init__(self):
         if min(self.context_len, self.beam_width, self.output_len, self.page_size) <= 0:
@@ -122,6 +125,20 @@ class GRPagedKVState:
         self.history = history
         self.has_reservation = True
 
+    def record_selection_ready(self) -> None:
+        if self.beam_pages.is_cuda:
+            if self._selection_ready is None:
+                self._selection_ready = torch.cuda.Event()
+            self._selection_ready.record(
+                torch.cuda.current_stream(self.beam_pages.device)
+            )
+
+    def wait_selection_ready(self) -> None:
+        if self._selection_ready is not None:
+            torch.cuda.current_stream(self.beam_pages.device).wait_event(
+                self._selection_ready
+            )
+
     def prepare_decode(self, context_locs: torch.Tensor) -> GRPagedForwardMetadata:
         if not self.has_reservation or self.step >= self.output_len - 1:
             raise RuntimeError("GR beam arena has no remaining decode step")
@@ -129,6 +146,7 @@ class GRPagedKVState:
             raise ValueError(
                 "GR decode requires exactly the leader's context locations"
             )
+        self.wait_selection_ready()
         # Radix checkpointing can replace the leader's context mapping. Capture
         # it after checkpointing, never an earlier member-row alias.
         context_locs = context_locs.to(dtype=torch.int64, copy=True)
@@ -168,15 +186,15 @@ class GRPagedKVState:
     def release(self, free_tokens: Callable[[torch.Tensor], None]) -> None:
         """Retire once, including aborts before member rows were created.
 
-        Overlap scheduling orders this stream after the GR forward through its
-        coarse write-after-read barrier. Drain it before returning arena pages;
-        a fatal stream error propagates instead of recycling in-use storage.
+        Cover the latest model/selection and this stream's metadata work before
+        returning arena pages, member rows or the leader's context.
         """
         if self.released:
             return
+        if self.has_reservation and self.beam_pages.is_cuda:
+            self.wait_selection_ready()
+            torch.cuda.current_stream(self.beam_pages.device).synchronize()
         if self.has_reservation and self.beam_pages.numel():
-            if self.beam_pages.is_cuda:
-                torch.cuda.current_stream(self.beam_pages.device).synchronize()
             # Free one representative token per whole owned page through the
             # caller's storage interface. At P=1 each token is its own page.
             free_tokens(self.beam_pages.reshape(-1) * self.page_size)
@@ -185,3 +203,4 @@ class GRPagedKVState:
         self.beam_pages = None
         self.history = None
         self._prepared_topk_indices = None
+        self._selection_ready = None
