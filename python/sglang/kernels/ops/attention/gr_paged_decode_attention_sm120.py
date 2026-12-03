@@ -1,10 +1,10 @@
-"""SM120 paged GR decode: split-KV warp MMA and SIMT beam history."""
+"""SM120 paged GR decode: page TMA, split-KV warp MMA and SIMT history."""
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass.cute.nvgpu import warp
+from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.runtime import from_dlpack
 from cutlass.memory import SmemAllocator
 from quack import layout_utils
@@ -53,10 +53,26 @@ def gr_paged_decode_attention(
         1 << (needed_splits - 1).bit_length(),
         max(1, context_pages.shape[1] * page_size // 256),
     )
+    tma_kv = (
+        page_size == 16
+        and dim in (64, 128)
+        and all(
+            t.dtype == torch.bfloat16
+            and t.data_ptr() % 16 == 0
+            and t.stride(-1) == 1
+            and all(0 < n <= 2**31 for n in t.shape)
+            and all(
+                0 < s * t.element_size() < 2**40 and s * t.element_size() % 16 == 0
+                for s in t.stride()[:-1]
+            )
+            for t in (key_pool, value_pool)
+        )
+    )
     cache_key = (
         q.device,
         page_size,
         num_splits,
+        tma_kv,
         tuple((t.dtype, tuple(t.shape), tuple(t.stride())) for t in inputs),
     )
     compiled = _COMPILED.get(cache_key)
@@ -82,11 +98,11 @@ def gr_paged_decode_attention(
             cute_tensors = [
                 from_dlpack(
                     t.detach(),
-                    assumed_align=t.element_size(),
+                    assumed_align=16 if tma_kv and i in (1, 2) else t.element_size(),
                     use_32bit_stride=False,
                     enable_tvm_ffi=True,
                 )
-                for t in tensors
+                for i, t in enumerate(tensors)
             ]
 
             kernel = _GRPagedDecodeSm120(
@@ -94,6 +110,7 @@ def gr_paged_decode_attention(
                 q_heads // kv_heads,
                 page_size,
                 num_splits,
+                tma_kv,
             )
 
             compiled = cute.compile(
@@ -111,11 +128,12 @@ def gr_paged_decode_attention(
 
 
 class _GRPagedDecodeSm120:
-    def __init__(self, head_dim, q_heads_per_kv_head, page_size, num_splits):
+    def __init__(self, head_dim, q_heads_per_kv_head, page_size, num_splits, tma_kv):
         self.head_dim = head_dim
         self.q_heads_per_kv_head = q_heads_per_kv_head
         self.page_size = page_size
         self.num_splits = num_splits
+        self.tma_kv = tma_kv
         self.combine_group_bits = (num_splits - 1).bit_length()
         self.combine_group_size = 1 << self.combine_group_bits
         self.tile_m = 32
@@ -138,7 +156,6 @@ class _GRPagedDecodeSm120:
         scale: cutlass.Float32,
         stream: cuda.CUstream,
     ):
-
         # Explicit shared layouts: SW128 for D64/128 and SW64 for P's N32.
         kv_atom = cute.make_composed_layout(
             cute.make_swizzle(3, 4, 3),
@@ -160,6 +177,27 @@ class _GRPagedDecodeSm120:
             kv_atom, (self.tile_n, self.head_dim), order=(0, 1)
         )
         sP_layout = cute.tile_to_shape(p_atom, (self.tile_m, self.tile_n), order=(0, 1))
+        tma_atom_k, tma_key = None, None
+        tma_atom_v, tma_value = None, None
+        if cutlass.const_expr(self.tma_kv):
+            # Each SW128 box holds one physical page and 64 BF16 channels.
+            tma_layout = cute.tile_to_shape(kv_atom, (16, 64), order=(0, 1))
+            tma_atom_k, tma_key = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                cute.make_tensor(
+                    key_pool.iterator, cute.select(key_pool.layout, [0, 2, 1])
+                ),
+                tma_layout,
+                (16, 64),
+            )
+            tma_atom_v, tma_value = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                cute.make_tensor(
+                    value_pool.iterator, cute.select(value_pool.layout, [0, 2, 1])
+                ),
+                tma_layout,
+                (16, 64),
+            )
         # Two independent warp-MMA M tiles; a four-lane group owns each row.
         tiled_mma_qk = cute.make_tiled_mma(
             warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16)),
@@ -190,6 +228,10 @@ class _GRPagedDecodeSm120:
             sP_layout,
             tiled_mma_qk,
             tiled_mma_pv,
+            tma_atom_k,
+            tma_key,
+            tma_atom_v,
+            tma_value,
         ).launch(
             grid=(
                 cute.ceil_div(q.shape[1], self.tile_m),
@@ -226,6 +268,10 @@ class _GRPagedDecodeSm120:
         sP_layout: cute.ComposedLayout,
         tiled_mma_qk: cute.TiledMma,
         tiled_mma_pv: cute.TiledMma,
+        tma_atom_k,
+        tma_key,
+        tma_atom_v,
+        tma_value,
     ):
         allocator = SmemAllocator()
 
@@ -266,6 +312,15 @@ class _GRPagedDecodeSm120:
         batch = batch_split // self.num_splits
         split = batch_split % self.num_splits
         thread_idx, _, _ = cute.arch.thread_idx()
+        context_barrier = None
+        if cutlass.const_expr(self.tma_kv):
+            context_barrier = allocator.allocate_array(cutlass.Uint64, 1)
+            if thread_idx < 32:
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_init(context_barrier, 1)
+                cpasync.prefetch_descriptor(tma_atom_k)
+                cpasync.prefetch_descriptor(tma_atom_v)
+            cute.arch.mbarrier_init_fence()
 
         beam_begin = beam_tile * self.tile_m
         kv_head = head // self.q_heads_per_kv_head
@@ -330,27 +385,50 @@ class _GRPagedDecodeSm120:
         context_tiles = cute.ceil_div(context_len, self.tile_n)
         first_tile = context_tiles * split // self.num_splits
         last_tile = context_tiles * (split + 1) // self.num_splits
+        tma_phase = cutlass.Int32(0)
         for context_tile in cutlass.range(first_tile, last_tile):
             context_begin = context_tile * self.tile_n
-            for i in cutlass.range(
-                self.tile_n * self.head_dim // self.num_threads, unroll_full=True
-            ):
-                linear = thread_idx + i * self.num_threads
-                local_token = linear // self.head_dim
-                dim = linear % self.head_dim
-                token = context_begin + local_token
-                key_value = cutlass.BFloat16(0.0)
-                value_value = cutlass.BFloat16(0.0)
-                if token < context_len:
-                    page = cutlass.Int64(context_pages[batch, token // self.page_size])
-                    slot = page * cutlass.Int64(self.page_size) + cutlass.Int64(
-                        token % self.page_size
+            tma_tile = cutlass.Boolean(False)
+            if cutlass.const_expr(self.tma_kv):
+                tma_tile = context_begin + self.tile_n <= context_len
+                if tma_tile:
+                    self.load_context_tma(
+                        sK,
+                        sV,
+                        context_pages,
+                        batch,
+                        kv_head,
+                        context_begin,
+                        tma_atom_k,
+                        tma_key,
+                        tma_atom_v,
+                        tma_value,
+                        context_barrier,
+                        tma_phase,
                     )
-                    key_value = key_pool[slot, kv_head, dim]
-                    value_value = value_pool[slot, kv_head, dim]
-                # Zero V too: masked probabilities must never multiply NaN padding.
-                sK[local_token, dim] = key_value
-                sV[local_token, dim] = value_value
+                    tma_phase ^= 1
+            if not tma_tile:
+                for i in cutlass.range(
+                    self.tile_n * self.head_dim // self.num_threads, unroll_full=True
+                ):
+                    linear = thread_idx + i * self.num_threads
+                    local_token = linear // self.head_dim
+                    dim = linear % self.head_dim
+                    token = context_begin + local_token
+                    key_value = cutlass.BFloat16(0.0)
+                    value_value = cutlass.BFloat16(0.0)
+                    if token < context_len:
+                        page = cutlass.Int64(
+                            context_pages[batch, token // self.page_size]
+                        )
+                        slot = page * cutlass.Int64(self.page_size) + cutlass.Int64(
+                            token % self.page_size
+                        )
+                        key_value = key_pool[slot, kv_head, dim]
+                        value_value = value_pool[slot, kv_head, dim]
+                    # A masked probability must never multiply NaN padding.
+                    sK[local_token, dim] = key_value
+                    sV[local_token, dim] = value_value
             cute.arch.sync_threads()
 
             scores.fill(0.0)
@@ -469,6 +547,58 @@ class _GRPagedDecodeSm120:
                     for c in cutlass.range_constexpr(num_output_columns):
                         dim = output_coordinates_mn[r, c][1]
                         partials[batch, beam, head, split, dim + 2] = accum_mn[r, c]
+
+    @cute.jit
+    def load_context_tma(
+        self,
+        sK: cute.Tensor,
+        sV: cute.Tensor,
+        context_pages: cute.Tensor,
+        batch: cutlass.Int32,
+        kv_head: cutlass.Int32,
+        context_begin: cutlass.Int32,
+        tma_atom_k,
+        tma_key,
+        tma_atom_v,
+        tma_value,
+        context_barrier,
+        phase: cutlass.Int32,
+    ):
+        thread_idx, _, _ = cute.arch.thread_idx()
+        if thread_idx < 32:
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    context_barrier, self.tile_n * self.head_dim * 2 * 2
+                )
+            for page_in_tile in cutlass.range_constexpr(self.tile_n // 16):
+                physical_page = context_pages[batch, context_begin // 16 + page_in_tile]
+                for half in cutlass.range_constexpr(self.head_dim // 64):
+                    src_k = cute.local_tile(
+                        tma_key[None, None, kv_head], (16, 64), (physical_page, half)
+                    )
+                    src_v = cute.local_tile(
+                        tma_value[None, None, kv_head], (16, 64), (physical_page, half)
+                    )
+                    dst_k = cute.local_tile(sK, (16, 64), (page_in_tile, half))
+                    dst_v = cute.local_tile(sV, (16, 64), (page_in_tile, half))
+                    copy_k, coord_k = cpasync.tma_partition(
+                        tma_atom_k,
+                        0,
+                        cute.make_layout(1),
+                        cute.group_modes(dst_k, 0, 2),
+                        cute.group_modes(src_k, 0, 2),
+                    )
+                    copy_v, coord_v = cpasync.tma_partition(
+                        tma_atom_v,
+                        0,
+                        cute.make_layout(1),
+                        cute.group_modes(dst_v, 0, 2),
+                        cute.group_modes(src_v, 0, 2),
+                    )
+                    # The TMA copy atom elects its issuing lane itself.
+                    cute.copy(tma_atom_k, coord_k, copy_k, tma_bar_ptr=context_barrier)
+                    cute.copy(tma_atom_v, coord_v, copy_v, tma_bar_ptr=context_barrier)
+        cute.arch.mbarrier_wait(context_barrier, phase)
 
     @cute.kernel
     def combine(self, partials: cute.Tensor, out: cute.Tensor):
