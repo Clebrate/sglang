@@ -10,7 +10,9 @@ from cutlass.memory import SmemAllocator
 from quack import layout_utils
 
 _LOG2_E = 1.4426950408889634
-_SPLIT_WAVES = 2
+_SPLIT_WAVES = 1
+# Empirical N64 context-work target; not a proven optimal split size.
+_CONTEXT_TOKENS_PER_SPLIT = 1024
 _COMPILED = {}
 
 
@@ -42,16 +44,27 @@ def gr_paged_decode_attention(
         context_lens,
         history_lens,
     )
-    num_ctas = batch * q_heads * ((width + 63) // 64)
-    target_ctas = int(
-        torch.cuda.get_device_properties(q.device).multi_processor_count * _SPLIT_WAVES
+    sm_count = torch.cuda.get_device_properties(q.device).multi_processor_count
+    context_capacity = context_pages.shape[1] * page_size
+    split_cap = min(16, max(1, context_capacity // 256))
+    large_ctas = batch * q_heads * ((width + 63) // 64)
+    large_need = (2 * sm_count + large_ctas - 1) // large_ctas
+    tile_m = 32 if large_need > split_cap else 64
+    tile_n = tile_m
+    num_ctas = batch * q_heads * ((width + tile_m - 1) // tile_m)
+    target_ctas = int(sm_count * (2 if tile_m == 32 else _SPLIT_WAVES))
+    needed_splits = max(
+        1,
+        (target_ctas + num_ctas - 1) // num_ctas,
+        (context_capacity + _CONTEXT_TOKENS_PER_SPLIT - 1) // _CONTEXT_TOKENS_PER_SPLIT,
     )
-    needed_splits = max(1, (target_ctas + num_ctas - 1) // num_ctas)
+    # Preserve the original two-wave policy as an upper bound on splitting.
+    parallelism_cap = max(1, (2 * sm_count + num_ctas - 1) // num_ctas)
     # Keep at least 256 context tokens per split at full capacity.
     num_splits = min(
-        16,
+        split_cap,
         1 << (needed_splits - 1).bit_length(),
-        max(1, context_pages.shape[1] * page_size // 256),
+        1 << (parallelism_cap - 1).bit_length(),
     )
     tma_kv = (
         page_size == 16
@@ -73,6 +86,7 @@ def gr_paged_decode_attention(
         page_size,
         num_splits,
         tma_kv,
+        (tile_m, tile_n),
         tuple((t.dtype, tuple(t.shape), tuple(t.stride())) for t in inputs),
     )
     compiled = _COMPILED.get(cache_key)
@@ -111,6 +125,8 @@ def gr_paged_decode_attention(
                 page_size,
                 num_splits,
                 tma_kv,
+                tile_m,
+                tile_n,
             )
 
             compiled = cute.compile(
@@ -128,7 +144,16 @@ def gr_paged_decode_attention(
 
 
 class _GRPagedDecodeSm120:
-    def __init__(self, head_dim, q_heads_per_kv_head, page_size, num_splits, tma_kv):
+    def __init__(
+        self,
+        head_dim,
+        q_heads_per_kv_head,
+        page_size,
+        num_splits,
+        tma_kv,
+        tile_m=64,
+        tile_n=64,
+    ):
         self.head_dim = head_dim
         self.q_heads_per_kv_head = q_heads_per_kv_head
         self.page_size = page_size
@@ -136,9 +161,9 @@ class _GRPagedDecodeSm120:
         self.tma_kv = tma_kv
         self.combine_group_bits = (num_splits - 1).bit_length()
         self.combine_group_size = 1 << self.combine_group_bits
-        self.tile_m = 64
-        self.tile_n = 64
-        self.num_threads = 128
+        self.tile_m = tile_m
+        self.tile_n = tile_n
+        self.num_threads = 2 * tile_m
 
     @cute.jit
     def __call__(
@@ -192,16 +217,16 @@ class _GRPagedDecodeSm120:
                 tma_layout,
                 (16, 64),
             )
-        # Four independent warp-MMA M tiles; a four-lane group owns each row.
+        # Each warp owns an independent M tile; a four-lane group owns each row.
         tiled_mma_qk = cute.make_tiled_mma(
             warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16)),
-            (4, 1, 1),
-            permutation_mnk=(64, 16, 16),
+            (self.num_threads // 32, 1, 1),
+            permutation_mnk=(self.tile_m, 16, 16),
         )
         tiled_mma_pv = cute.make_tiled_mma(
             warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16)),
-            (4, 1, 1),
-            permutation_mnk=(64, 16, 16),
+            (self.num_threads // 32, 1, 1),
+            permutation_mnk=(self.tile_m, 16, 16),
         )
 
         self.kernel(
