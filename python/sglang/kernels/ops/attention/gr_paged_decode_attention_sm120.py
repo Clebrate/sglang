@@ -359,6 +359,22 @@ class _GRPagedDecodeSm120:
         fragment_v = thr_mma_pv.make_fragment_B(shared_v)
         smem_copy = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16)
         cute.copy(smem_copy, shared_q, fragment_q)
+        smem_atom_k = cute.make_copy_atom(
+            warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.BFloat16
+        )
+        smem_atom_v = cute.make_copy_atom(
+            warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4), cutlass.BFloat16
+        )
+        smem_copy_k = cute.make_tiled_copy_B(smem_atom_k, tiled_mma_qk).get_slice(
+            thread_idx
+        )
+        smem_copy_v = cute.make_tiled_copy_B(smem_atom_v, tiled_mma_pv).get_slice(
+            thread_idx
+        )
+        shared_k_copy = smem_copy_k.partition_S(sK)
+        shared_v_copy = smem_copy_v.partition_S(sVt)
+        fragment_k_copy = smem_copy_k.retile(fragment_k)
+        fragment_v_copy = smem_copy_v.retile(fragment_v)
 
         score_coordinates = tiled_mma_qk.get_slice(thread_idx).partition_C(
             cute.make_identity_tensor((self.tile_m, self.tile_n))
@@ -433,7 +449,11 @@ class _GRPagedDecodeSm120:
 
             scores.fill(0.0)
             for k in cutlass.range_constexpr(cute.size(shared_q, mode=[2])):
-                cute.copy(smem_copy, shared_k[None, None, k], fragment_k[None, None, 0])
+                cute.copy(
+                    smem_copy_k,
+                    shared_k_copy[None, None, k],
+                    fragment_k_copy[None, None, 0],
+                )
                 cute.gemm(
                     tiled_mma_qk,
                     scores,
@@ -479,7 +499,11 @@ class _GRPagedDecodeSm120:
             cute.arch.sync_threads()
             for k in cutlass.range_constexpr(cute.size(shared_p, mode=[2])):
                 cute.copy(smem_copy, shared_p[None, None, k], fragment_p[None, None, 0])
-                cute.copy(smem_copy, shared_v[None, None, k], fragment_v[None, None, 0])
+                cute.copy(
+                    smem_copy_v,
+                    shared_v_copy[None, None, k],
+                    fragment_v_copy[None, None, 0],
+                )
                 cute.gemm(
                     tiled_mma_pv,
                     accum,
