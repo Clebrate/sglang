@@ -1,4 +1,4 @@
-"""SM120 O0 paged GR decode: warp MMA context and SIMT beam history."""
+"""SM120 paged GR decode: split-KV warp MMA and SIMT beam history."""
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -10,6 +10,7 @@ from cutlass.memory import SmemAllocator
 from quack import layout_utils
 
 _LOG2_E = 1.4426950408889634
+_SPLIT_WAVES = 2
 _COMPILED = {}
 
 
@@ -27,14 +28,11 @@ def gr_paged_decode_attention(
     scale,
     _workspace=None,
 ):
-    # O0 needs no scratch; accept the shared backend's workspace interface.
-    _, _, q_heads, dim = q.shape
+    batch, width, q_heads, dim = q.shape
     kv_heads = key_pool.shape[1]
-    assert dim in (64, 128), "SM120 O0 supports head dimensions 64 and 128"
+    assert dim in (64, 128), "SM120 supports head dimensions 64 and 128"
 
-    out = torch.empty_like(q)
-
-    tensors = (
+    inputs = (
         q,
         key_pool,
         value_pool,
@@ -43,15 +41,43 @@ def gr_paged_decode_attention(
         ancestor_columns,
         context_lens,
         history_lens,
-        out,
+    )
+    num_ctas = batch * q_heads * ((width + 31) // 32)
+    target_ctas = int(
+        torch.cuda.get_device_properties(q.device).multi_processor_count * _SPLIT_WAVES
+    )
+    needed_splits = max(1, (target_ctas + num_ctas - 1) // num_ctas)
+    # Keep at least eight N32 context tiles per split at full capacity.
+    num_splits = min(
+        16,
+        1 << (needed_splits - 1).bit_length(),
+        max(1, context_pages.shape[1] * page_size // 256),
     )
     cache_key = (
         q.device,
         page_size,
-        tuple((t.dtype, tuple(t.shape), tuple(t.stride())) for t in tensors),
+        num_splits,
+        tuple((t.dtype, tuple(t.shape), tuple(t.stride())) for t in inputs),
     )
     compiled = _COMPILED.get(cache_key)
     with torch.cuda.device(q.device):
+        out = torch.empty_like(q)
+        partials = out
+        if num_splits > 1:
+            workspace = _workspace
+            if torch.cuda.is_current_stream_capturing():
+                workspace = None
+            workspace_key = (cache_key, torch.cuda.current_stream().cuda_stream)
+            partials = workspace.get(workspace_key) if workspace is not None else None
+            if partials is None:
+                partials = torch.empty(
+                    (batch, width, q_heads, num_splits, dim + 2),
+                    dtype=torch.float32,
+                    device=q.device,
+                )
+                if workspace is not None:
+                    workspace[workspace_key] = partials
+        tensors = (*inputs, partials, out)
         if compiled is None:
             cute_tensors = [
                 from_dlpack(
@@ -67,6 +93,7 @@ def gr_paged_decode_attention(
                 dim,
                 q_heads // kv_heads,
                 page_size,
+                num_splits,
             )
 
             compiled = cute.compile(
@@ -84,10 +111,13 @@ def gr_paged_decode_attention(
 
 
 class _GRPagedDecodeSm120:
-    def __init__(self, head_dim, q_heads_per_kv_head, page_size):
+    def __init__(self, head_dim, q_heads_per_kv_head, page_size, num_splits):
         self.head_dim = head_dim
         self.q_heads_per_kv_head = q_heads_per_kv_head
         self.page_size = page_size
+        self.num_splits = num_splits
+        self.combine_group_bits = (num_splits - 1).bit_length()
+        self.combine_group_size = 1 << self.combine_group_bits
         self.tile_m = 32
         self.tile_n = 32
         self.num_threads = 64
@@ -103,6 +133,7 @@ class _GRPagedDecodeSm120:
         ancestor_columns: cute.Tensor,
         context_lens: cute.Tensor,
         history_lens: cute.Tensor,
+        partials: cute.Tensor,
         out: cute.Tensor,
         scale: cutlass.Float32,
         stream: cuda.CUstream,
@@ -150,6 +181,7 @@ class _GRPagedDecodeSm120:
             ancestor_columns,
             context_lens,
             history_lens,
+            partials,
             out,
             scale,
             sQ_layout,
@@ -162,11 +194,17 @@ class _GRPagedDecodeSm120:
             grid=(
                 cute.ceil_div(q.shape[1], self.tile_m),
                 q.shape[2],
-                q.shape[0],
+                q.shape[0] * self.num_splits,
             ),
             block=(self.num_threads, 1, 1),
             stream=stream,
         )
+        if cutlass.const_expr(self.num_splits > 1):
+            self.combine(partials, out).launch(
+                grid=(cute.ceil_div(q.shape[1], 4), q.shape[2], q.shape[0]),
+                block=(128, 1, 1),
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -179,6 +217,7 @@ class _GRPagedDecodeSm120:
         ancestor_columns: cute.Tensor,
         context_lens: cute.Tensor,
         history_lens: cute.Tensor,
+        partials: cute.Tensor,
         out: cute.Tensor,
         scale: cutlass.Float32,
         sQ_layout: cute.ComposedLayout,
@@ -223,7 +262,9 @@ class _GRPagedDecodeSm120:
             cute.select(sV.layout, mode=[1, 0]),
         )
 
-        beam_tile, head, batch = cute.arch.block_idx()
+        beam_tile, head, batch_split = cute.arch.block_idx()
+        batch = batch_split // self.num_splits
+        split = batch_split % self.num_splits
         thread_idx, _, _ = cute.arch.thread_idx()
 
         beam_begin = beam_tile * self.tile_m
@@ -286,7 +327,10 @@ class _GRPagedDecodeSm120:
         row_max.fill(-cutlass.Float32.inf)
         row_sum.fill(0.0)
 
-        for context_tile in cutlass.range(cute.ceil_div(context_len, self.tile_n)):
+        context_tiles = cute.ceil_div(context_len, self.tile_n)
+        first_tile = context_tiles * split // self.num_splits
+        last_tile = context_tiles * (split + 1) // self.num_splits
+        for context_tile in cutlass.range(first_tile, last_tile):
             context_begin = context_tile * self.tile_n
             for i in cutlass.range(
                 self.tile_n * self.head_dim // self.num_threads, unroll_full=True
@@ -370,7 +414,7 @@ class _GRPagedDecodeSm120:
 
         # Four threads share a beam row. Its short, private history stays SIMT.
         quad_lane = thread_idx % 4
-        for history_step in cutlass.range(history_len):
+        for history_step in cutlass.range(split, history_len, self.num_splits):
             for r in cutlass.range_constexpr(num_rows):
                 local_beam = output_coordinates_mn[r, 0][0]
                 beam = beam_begin + local_beam
@@ -409,11 +453,72 @@ class _GRPagedDecodeSm120:
         for r in cutlass.range_constexpr(num_rows):
             beam = beam_begin + output_coordinates_mn[r, 0][0]
             if beam < q.shape[1]:
-                inv_sum = cutlass.Float32(0.0)
-                if row_sum[r] > 0.0:
-                    inv_sum = cutlass.Float32(1.0) / row_sum[r]
-                for c in cutlass.range_constexpr(num_output_columns):
-                    dim = output_coordinates_mn[r, c][1]
+                if cutlass.const_expr(self.num_splits == 1):
+                    inv_sum = cutlass.Float32(0.0)
+                    if row_sum[r] > 0.0:
+                        inv_sum = cutlass.Float32(1.0) / row_sum[r]
+                    for c in cutlass.range_constexpr(num_output_columns):
+                        dim = output_coordinates_mn[r, c][1]
+                        out[batch, beam, head, dim] = cutlass.BFloat16(
+                            accum_mn[r, c] * inv_sum
+                        )
+                else:
+                    if quad_lane == 0:
+                        partials[batch, beam, head, split, 0] = row_max[r]
+                        partials[batch, beam, head, split, 1] = row_sum[r]
+                    for c in cutlass.range_constexpr(num_output_columns):
+                        dim = output_coordinates_mn[r, c][1]
+                        partials[batch, beam, head, split, dim + 2] = accum_mn[r, c]
+
+    @cute.kernel
+    def combine(self, partials: cute.Tensor, out: cute.Tensor):
+        # One warp merges one beam's unnormalized FP32 attention states.
+        beam_tile, head, batch = cute.arch.block_idx()
+        thread, _, _ = cute.arch.thread_idx()
+        beam = beam_tile * 4 + thread // 32
+        lane = thread % 32
+        lane_split = lane % self.combine_group_size
+        if beam < out.shape[1]:
+            split_max = -cutlass.Float32.inf
+            split_sum = cutlass.Float32(0.0)
+            if lane_split < self.num_splits:
+                split_max = partials[batch, beam, head, lane_split, 0]
+                split_sum = partials[batch, beam, head, lane_split, 1]
+            row_max = split_max
+            for i in cutlass.range_constexpr(self.combine_group_bits):
+                row_max = cute.arch.fmax(
+                    row_max, cute.arch.shuffle_sync_bfly(row_max, offset=1 << i)
+                )
+            safe_max = row_max
+            if row_max == -cutlass.Float32.inf:
+                safe_max = cutlass.Float32(0.0)
+            weight = cute.math.exp2((split_max - safe_max) * _LOG2_E)
+            denominator = weight * split_sum
+            for i in cutlass.range_constexpr(self.combine_group_bits):
+                denominator += cute.arch.shuffle_sync_bfly(denominator, offset=1 << i)
+
+            numerators = cute.make_rmem_tensor(
+                (cute.ceil_div(self.head_dim, 32),), cutlass.Float32
+            )
+            numerators.fill(0.0)
+            for split in cutlass.range_constexpr(self.num_splits):
+                split_weight = cute.arch.shuffle_sync(
+                    weight,
+                    split,
+                    mask_and_clamp=((32 - self.combine_group_size) << 8) | 31,
+                )
+                for i in cutlass.range_constexpr(cute.ceil_div(self.head_dim, 32)):
+                    dim = lane + i * 32
+                    if dim < self.head_dim:
+                        numerators[i] += (
+                            split_weight * partials[batch, beam, head, split, dim + 2]
+                        )
+            inv_sum = cutlass.Float32(0.0)
+            if denominator > 0.0:
+                inv_sum = cutlass.Float32(1.0) / denominator
+            for i in cutlass.range_constexpr(cute.ceil_div(self.head_dim, 32)):
+                dim = lane + i * 32
+                if dim < self.head_dim:
                     out[batch, beam, head, dim] = cutlass.BFloat16(
-                        accum_mn[r, c] * inv_sum
+                        numerators[i] * inv_sum
                     )
