@@ -12,14 +12,12 @@ from sglang.kernels.ops.attention.flash_attention_v4 import (
     flash_attn_with_kvcache,
     is_flash_attention_v4_available,
 )
-from sglang.kernels.ops.attention.gr_paged_decode_attention import (
-    gr_paged_decode_attention,
-)
 from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata, GRPagedKVState
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.gr_paged_backend import (
     GRPagedAttentionBackend,
     _torch_attention,
+    gr_paged_decode_attention,
     torch_decode_attention,
     torch_prefill_attention,
     validate_gr_paged_configuration,

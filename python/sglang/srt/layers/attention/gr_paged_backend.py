@@ -1,6 +1,6 @@
 """GR attention over paged context and a group-owned beam arena.
 
-Prefill reuses FA4; Hopper BF16 decode uses the CuTe paged operator.
+Prefill reuses FA4; Hopper and SM120 BF16 decode use CuTe paged operators.
 Context plus selected ancestry is one softmax domain during decode.
 """
 
@@ -13,9 +13,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_with_kvcache
-from sglang.kernels.ops.attention.gr_paged_decode_attention import (
-    gr_paged_decode_attention,
-)
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -23,6 +20,19 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
+
+# Select once per worker, outside the decode hot path.
+_device_capability = (
+    torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+)
+if _device_capability == (12, 0):
+    from sglang.kernels.ops.attention.gr_paged_decode_attention_sm120 import (
+        gr_paged_decode_attention,
+    )
+else:
+    from sglang.kernels.ops.attention.gr_paged_decode_attention import (
+        gr_paged_decode_attention,
+    )
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata
