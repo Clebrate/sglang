@@ -62,7 +62,7 @@ class SIDPagedAttentionBackend(GRPagedAttentionBackend):
         return output
 
     def _decode_attention(self, q, key_pool, value_pool, meta, scale):
-        width, heads, dim = q.shape
+        width, heads, dim = q.shape[-3:]
         if scale != dim**-0.5:
             raise ValueError("SID reference decode requires inverse-sqrt head scaling")
         context_locations = _context_locations(

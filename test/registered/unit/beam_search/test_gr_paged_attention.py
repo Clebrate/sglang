@@ -19,9 +19,6 @@ from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata, GRPagedKVSta
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.gr_paged_backend import (
     GRPagedAttentionBackend,
-    _torch_attention,
-    torch_decode_attention,
-    torch_prefill_attention,
     validate_gr_paged_configuration,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -148,87 +145,6 @@ def graph_backend(device="cpu", max_context_len=64):
 
 
 class TestGRPagedAttention(unittest.TestCase):
-    def setUp(self):
-        torch.manual_seed(17)
-
-    def test_offset_causal_extension(self):
-        # Suffix query 0 is absolute position 3, not position 0. The later
-        # value 1000 must remain invisible to it, including on a partial page.
-        q = torch.zeros(2, 4, 2)
-        key_pool = torch.full((32, 1, 2), torch.nan)
-        value_pool = torch.full_like(key_pool, torch.nan)
-        pages = torch.tensor([3, 6])
-        slots = torch.tensor([12, 13, 14, 15, 24])
-        key_pool[slots] = 0
-        values = torch.tensor([1, 2, 3, 4, 1000.0])
-        value_pool[slots] = values[:, None, None]
-        actual = torch_prefill_attention(q, key_pool, value_pool, pages, 5, 4, 3, 1.0)
-        expected = torch.tensor([2.5, 202.0])[:, None, None].expand_as(actual)
-        torch.testing.assert_close(actual, expected)
-
-    def test_shared_parent_without_sibling_or_padding_visibility(self):
-        context = torch.zeros(3, 1, 2)
-        beam_k = torch.zeros(2, 2, 1, 2)
-        beam_v = torch.tensor([[2.0, 1000.0], [4.0, 8.0]])[:, :, None, None].expand_as(
-            beam_k
-        )
-        ancestry = torch.tensor([[0, 0], [0, 1]])
-        key, value, meta = layout(context, context, beam_k, beam_v, 4, ancestry)
-        actual = torch_decode_attention(torch.zeros(2, 4, 2), key, value, meta, 1.0)
-        expected = torch.tensor([1.2, 2.0])[:, None, None].expand_as(actual)
-        torch.testing.assert_close(actual, expected)
-
-    def test_pages_and_tp_are_exact_with_fixed_arithmetic(self):
-        for width in (2, 5, 17):
-            with self.subTest(width=width):
-                context_k = torch.randn(35, 4, 8).bfloat16()
-                context_v = torch.randn_like(context_k)
-                beam_k = torch.randn(3, width, 4, 8).bfloat16()
-                beam_v = torch.randn_like(beam_k)
-                q = torch.randn(width, 16, 8).bfloat16()
-                ancestry = torch.stack(
-                    (
-                        torch.arange(width) % 2,
-                        torch.zeros(width, dtype=torch.long),
-                        torch.arange(width),
-                    ),
-                    1,
-                )
-                oracle = None
-                for page_size in (1, 4, 16, 32):
-                    key, value, meta = layout(
-                        context_k, context_v, beam_k, beam_v, page_size, ancestry
-                    )
-                    actual = torch_decode_attention(q, key, value, meta, 8**-0.5)
-                    if oracle is None:
-                        oracle = actual
-                    torch.testing.assert_close(actual, oracle, atol=0, rtol=0)
-                    for tp in (2, 4):
-                        outputs = [
-                            torch_decode_attention(qpart, kpart, vpart, meta, 8**-0.5)
-                            for qpart, kpart, vpart in zip(
-                                q.chunk(tp, 1), key.chunk(tp, 1), value.chunk(tp, 1)
-                            )
-                        ]
-                        torch.testing.assert_close(
-                            torch.cat(outputs, 1), oracle, atol=0, rtol=0
-                        )
-                for beam in range(width):
-                    k = torch.cat((context_k, beam_k[torch.arange(3), ancestry[beam]]))
-                    v = torch.cat((context_v, beam_v[torch.arange(3), ancestry[beam]]))
-                    expected = dense_attention(q[beam : beam + 1], k, v, 8**-0.5)
-                    torch.testing.assert_close(
-                        oracle[beam : beam + 1], expected, atol=0.002, rtol=0.008
-                    )
-
-    def test_prefill_matches_dense_oracle_across_query_blocks(self):
-        q = torch.randn(37, 8, 8)
-        k = torch.randn(42, 2, 8)
-        v = torch.randn_like(k)
-        expected = dense_attention(q, k, v, 8**-0.5, offset=5)
-        actual = _torch_attention(q, k, v, 8**-0.5, query_offset=5)
-        torch.testing.assert_close(actual, expected, atol=3e-7, rtol=3e-6)
-
     def test_prefill_consumes_previously_written_kv(self):
         context_k = torch.zeros(3, 1, 2)
         context_v = torch.tensor([2.0, 4.0, 6.0])[:, None, None].expand_as(context_k)
@@ -255,27 +171,24 @@ class TestGRPagedAttention(unittest.TestCase):
             context_pages=meta.context_pages, context_len=3, prefix_len=0
         )
         # Keep this CPU test focused on the fused writer's KV ownership.
-        backend._prefill_attention = Mock(
-            side_effect=lambda q, k, v, meta, scale, out=None: torch_prefill_attention(
-                q,
-                k,
-                v,
-                meta.context_pages,
-                meta.context_len,
-                16,
-                meta.prefix_len,
-                scale,
-            )
-        )
-        expected = torch.tensor([2.0, 3.0, 4.0])
-        q = torch.zeros(len(expected), 8)
+        expected = torch.tensor([2.0, 3.0, 4.0])[:, None].expand(3, 8)
+        backend._prefill_attention = Mock(return_value=expected.reshape(3, 4, 2))
+        q = torch.zeros_like(expected)
         # Absent or stale input K/V must not replace a fused writer's data.
         for kv in (None, torch.full((len(expected), 1, 2), torch.nan)):
             with self.subTest(missing_kv=kv is None):
                 actual = backend.forward_extend(
                     q, kv, kv, layer, SimpleNamespace(), save_kv_cache=False
                 )
-                torch.testing.assert_close(actual, expected[:, None].expand_as(q))
+                torch.testing.assert_close(actual, expected)
+                query, key_arg, value_arg, metadata_arg, scale = (
+                    backend._prefill_attention.call_args.args
+                )
+                self.assertEqual(query.shape, (3, 4, 2))
+                self.assertIs(key_arg, key)
+                self.assertIs(value_arg, value)
+                self.assertIs(metadata_arg, backend.forward_metadata)
+                self.assertEqual(scale, layer.scaling)
         backend.token_to_kv_pool.set_kv_buffer.assert_not_called()
 
     def test_configuration_scope(self):
@@ -618,12 +531,6 @@ class TestFA4GRPagedPrefillAttention(unittest.TestCase):
             num_splits=0,
         )
         torch.testing.assert_close(actual, dense, atol=0.002, rtol=0.008)
-        original = torch_prefill_attention(
-            q, key, value, metadata.context_pages, 4700, 16, 0, layer.scaling
-        )
-        torch.testing.assert_close(
-            original, reference.to(q.dtype), atol=0.002, rtol=0.008
-        )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CuTe decode requires CUDA")

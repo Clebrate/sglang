@@ -133,14 +133,33 @@ class TestSIDPagedAttention(unittest.TestCase):
                     topk_indices=torch.tensor([[0, 0], [0, 1]]),
                     out_cache_loc=torch.tensor([24, 25]),
                 )
+                backend = self.backend(tp)
+                backend.forward_metadata = meta
+                backend.token_to_kv_pool = SimpleNamespace(
+                    get_kv_buffer=lambda layer_id: (key, value)
+                )
+                layer = SimpleNamespace(
+                    layer_id=0,
+                    tp_q_head_num=heads,
+                    head_dim=dim,
+                    scaling=dim**-0.5,
+                    is_cross_attention=False,
+                    logit_cap=0,
+                    sliding_window_size=-1,
+                )
                 with patch(
                     "examples.runtime.sid_gr.paged_attention.beam_decode_with_reference_splits",
                     side_effect=lambda query, *a, **kw: query,
                 ) as kernel:
-                    actual = self.backend(tp)._decode_attention(
-                        q, key, value, meta, dim**-0.5
+                    actual = backend.forward_decode(
+                        q.flatten(1),
+                        None,
+                        None,
+                        layer,
+                        SimpleNamespace(),
+                        save_kv_cache=False,
                     )
-                torch.testing.assert_close(actual, q, atol=0, rtol=0)
+                torch.testing.assert_close(actual, q.flatten(1), atol=0, rtol=0)
                 args = kernel.call_args.args
                 torch.testing.assert_close(args[1], key[[12, 13, 14]][None])
                 torch.testing.assert_close(args[2], value[[12, 13, 14]][None])

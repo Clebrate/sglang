@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import gcd
-from typing import TYPE_CHECKING
 
 import torch
 
@@ -23,9 +22,6 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
-
-if TYPE_CHECKING:
-    from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata
 
 
 @dataclass(frozen=True)
@@ -50,74 +46,6 @@ class _DecodeMetadata:
 def _context_locations(pages, length, page_size):
     positions = torch.arange(length, device=pages.device, dtype=torch.int64)
     return pages[positions // page_size].long() * page_size + positions % page_size
-
-
-def _torch_attention(q, k, v, scale, *, query_offset=None, query_block_size=32):
-    """FP32 QK/softmax/PV with local-head GQA and model-dtype output.
-
-    Shapes are tokens x local heads x head dimension. Processing one KV head's
-    GQA group at a time keeps GEMM geometry independent of TP size.
-    query_offset supplies absolute causal positions for prefix extension;
-    None means all supplied keys are legal (ancestry-filtered beam decode).
-    """
-    q_heads, kv_heads = q.shape[1], k.shape[1]
-    if q_heads % kv_heads or k.shape[1] != v.shape[1]:
-        raise ValueError("gr_paged requires integral local Q/KV head grouping")
-    groups = q_heads // kv_heads
-    result = q.new_empty((q.shape[0], q_heads, v.shape[-1]))
-    key_positions = torch.arange(k.shape[0], device=q.device)
-    for head in range(kv_heads):
-        key = k[:, head].float().transpose(0, 1)
-        value = v[:, head].float()
-        head_slice = slice(head * groups, (head + 1) * groups)
-        for start in range(0, q.shape[0], query_block_size):
-            end = min(start + query_block_size, q.shape[0])
-            query = q[start:end, head_slice].float().transpose(0, 1)
-            logits = torch.matmul(query, key) * scale
-            if query_offset is not None:
-                query_positions = torch.arange(
-                    query_offset + start, query_offset + end, device=q.device
-                )
-                logits.masked_fill_(
-                    key_positions[None, :] > query_positions[:, None], -torch.inf
-                )
-            output = torch.matmul(torch.softmax(logits, dim=-1), value)
-            result[start:end, head_slice] = output.transpose(0, 1).to(q.dtype)
-    return result
-
-
-def torch_prefill_attention(
-    q, key_pool, value_pool, context_pages, context_len, page_size, prefix_len, scale
-):
-    """Read paged context in logical order and apply offset causality."""
-    locations = _context_locations(context_pages, context_len, page_size)
-    return _torch_attention(
-        q, key_pool[locations], value_pool[locations], scale, query_offset=prefix_len
-    )
-
-
-def torch_decode_attention(
-    q, key_pool, value_pool, metadata: GRPagedForwardMetadata, scale
-):
-    """Read context + ancestry, including this step's just-written token.
-
-    A native replacement can consume the same context/beam pages and
-    topk_indices directly; this POC gathers exactly those legal keys.
-    """
-    context_locations = _context_locations(
-        metadata.context_pages, metadata.context_len, metadata.page_size
-    )
-    context_k = key_pool[context_locations].float()
-    context_v = value_pool[context_locations].float()
-    beam_locations = metadata.beam_locations()
-    result = q.new_empty((q.shape[0], q.shape[1], value_pool.shape[-1]))
-    for beam in range(metadata.beam_width):
-        key = torch.cat((context_k, key_pool[beam_locations[beam]].float()), dim=0)
-        value = torch.cat((context_v, value_pool[beam_locations[beam]].float()), dim=0)
-        result[beam : beam + 1] = _torch_attention(
-            q[beam : beam + 1], key, value, scale
-        )
-    return result
 
 
 def validate_gr_paged_configuration(config):
