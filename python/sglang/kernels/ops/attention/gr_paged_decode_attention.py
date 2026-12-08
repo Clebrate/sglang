@@ -1,3 +1,5 @@
+from math import gcd
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -75,7 +77,8 @@ def gr_paged_decode_attention(
         # TensorMap eligibility is fixed by the cached shape/stride signature.
         tma_kv = (
             async_kv
-            and page_size == 16
+            and page_size > 0
+            and page_size % 16 == 0
             and dim in (64, 128)
             and all(
                 all(0 < n <= 2**31 for n in t.shape)
@@ -162,6 +165,7 @@ class _GRPagedDecode:
         self.num_stages = 2 if async_kv else 1
         self.tile_m = 128 if tma_kv else 64
         self.tile_n = 128 if tma_kv else 64
+        self.tma_rows = gcd(page_size, self.tile_n)
         self.consumer_threads = 256 if tma_kv else 128
         self.consumer_warps = self.consumer_threads // 32
         self.num_threads = self.consumer_threads + 128 if tma_kv else 128
@@ -210,14 +214,16 @@ class _GRPagedDecode:
         if cutlass.const_expr(self.tma_kv):
             # A SW128 piece spans 64 BF16 values along D. Keep the pool's
             # original strides; this view only places the head mode last.
-            tma_layout = cute.tile_to_shape(smem_atom, (16, 64), order=(0, 1))
+            tma_layout = cute.tile_to_shape(
+                smem_atom, (self.tma_rows, 64), order=(0, 1)
+            )
             tma_atom_k, tma_key = cpasync.make_tiled_tma_atom(
                 cpasync.CopyBulkTensorTileG2SOp(),
                 cute.make_tensor(
                     key_pool.iterator, cute.select(key_pool.layout, [0, 2, 1])
                 ),
                 tma_layout,
-                (16, 64),
+                (self.tma_rows, 64),
             )
             tma_atom_v, tma_value = cpasync.make_tiled_tma_atom(
                 cpasync.CopyBulkTensorTileG2SOp(),
@@ -225,7 +231,7 @@ class _GRPagedDecode:
                     value_pool.iterator, cute.select(value_pool.layout, [0, 2, 1])
                 ),
                 tma_layout,
-                (16, 64),
+                (self.tma_rows, 64),
             )
 
         mma_qk_op = warpgroup.MmaF16BF16Op(
@@ -267,7 +273,9 @@ class _GRPagedDecode:
             history_lens,
             partials,
             out,
-            scale,
+            # Keep context, history and split maxima in the same log2 domain.
+            # Conversion is once per invocation, outside the device tile loop.
+            scale * cutlass.Float32(_LOG2_E),
             tma_atom_k,
             tma_key,
             tma_atom_v,
@@ -768,11 +776,11 @@ class _GRPagedDecode:
                         safe_max = new_max
                         if new_max == -cutlass.Float32.inf:
                             safe_max = cutlass.Float32(0.0)
-                        old_weight = cute.math.exp2((row_max[r] - safe_max) * _LOG2_E)
+                        old_weight = cute.math.exp2((row_max[r] - safe_max))
                         tile_sum = cutlass.Float32(0.0)
                         for c in cutlass.range_constexpr(num_score_columns):
                             weight = cute.math.exp2(
-                                (scores_mn[r, c] - safe_max) * _LOG2_E
+                                (scores_mn[r, c] - safe_max)
                             )
                             scores_mn[r, c] = weight
                             tile_sum += weight
@@ -841,8 +849,8 @@ class _GRPagedDecode:
                     score *= scale
                     if beam < q.shape[1]:
                         new_max = cute.arch.fmax(row_max[r], score)
-                        old_weight = cute.math.exp2((row_max[r] - new_max) * _LOG2_E)
-                        token_weight = cute.math.exp2((score - new_max) * _LOG2_E)
+                        old_weight = cute.math.exp2((row_max[r] - new_max))
+                        token_weight = cute.math.exp2((score - new_max))
                         row_sum[r] = row_sum[r] * old_weight + token_weight
                         row_max[r] = new_max
                         for c in cutlass.range_constexpr(num_output_columns):
@@ -940,10 +948,10 @@ class _GRPagedDecode:
             safe_max = new_max
             if new_max == -cutlass.Float32.inf:
                 safe_max = cutlass.Float32(0.0)
-            old_weight = cute.math.exp2((row_max[r] - safe_max) * _LOG2_E)
+            old_weight = cute.math.exp2((row_max[r] - safe_max))
             tile_sum = cutlass.Float32(0.0)
             for c in cutlass.range_constexpr(num_score_columns):
-                weight = cute.math.exp2((scores_mn[r, c] - safe_max) * _LOG2_E)
+                weight = cute.math.exp2((scores_mn[r, c] - safe_max))
                 scores_mn[r, c] = weight
                 tile_sum += weight
             # Reduce only this tile; previous row_sum is already replicated.
@@ -1031,18 +1039,20 @@ class _GRPagedDecode:
                     cute.arch.mbarrier_expect_tx(
                         full_barriers + stage, self.tile_n * self.head_dim * 2
                     )
-                for page_in_tile in cutlass.range_constexpr(self.tile_n // 16):
-                    physical_page = context_pages[
-                        batch, context_begin // 16 + page_in_tile
-                    ]
+                for chunk in cutlass.range_constexpr(self.tile_n // self.tma_rows):
+                    token = context_begin + chunk * self.tma_rows
+                    physical_page = context_pages[batch, token // self.page_size]
+                    slot = physical_page * self.page_size + token % self.page_size
                     for half in cutlass.range_constexpr(self.head_dim // 64):
                         src = cute.local_tile(
                             tma_tensor[None, None, kv_head],
-                            (16, 64),
-                            (physical_page, half),
+                            (self.tma_rows, 64),
+                            (slot // self.tma_rows, half),
                         )
                         dst = cute.local_tile(
-                            sPool[None, None, stage], (16, 64), (page_in_tile, half)
+                            sPool[None, None, stage],
+                            (self.tma_rows, 64),
+                            (chunk, half),
                         )
                         copy_dst, copy_src = cpasync.tma_partition(
                             tma_atom,
@@ -1164,23 +1174,27 @@ class _GRPagedDecode:
                         cute.arch.mbarrier_expect_tx(
                             context_barrier, self.tile_n * self.head_dim * 2 * 2
                         )
-                    for page_in_tile in cutlass.range_constexpr(self.tile_n // 16):
-                        physical_page = context_pages[
-                            batch, context_begin // 16 + page_in_tile
-                        ]
+                    for chunk in cutlass.range_constexpr(self.tile_n // self.tma_rows):
+                        token = context_begin + chunk * self.tma_rows
+                        physical_page = context_pages[batch, token // self.page_size]
+                        slot = physical_page * self.page_size + token % self.page_size
                         for half in cutlass.range_constexpr(self.head_dim // 64):
                             src_k = cute.local_tile(
                                 tma_key[None, None, kv_head],
-                                (16, 64),
-                                (physical_page, half),
+                                (self.tma_rows, 64),
+                                (slot // self.tma_rows, half),
                             )
                             src_v = cute.local_tile(
                                 tma_value[None, None, kv_head],
-                                (16, 64),
-                                (physical_page, half),
+                                (self.tma_rows, 64),
+                                (slot // self.tma_rows, half),
                             )
-                            dst_k = cute.local_tile(sK, (16, 64), (page_in_tile, half))
-                            dst_v = cute.local_tile(sV, (16, 64), (page_in_tile, half))
+                            dst_k = cute.local_tile(
+                                sK, (self.tma_rows, 64), (chunk, half)
+                            )
+                            dst_v = cute.local_tile(
+                                sV, (self.tma_rows, 64), (chunk, half)
+                            )
                             copy_k, coord_k = cpasync.tma_partition(
                                 tma_atom_k,
                                 0,
@@ -1305,7 +1319,7 @@ class _GRPagedDecode:
 
     @cute.kernel
     def combine(self, partials: cute.Tensor, out: cute.Tensor):
-        # Merge unnormalized (max, sum, weighted V) states from the partitions.
+        # Merge states whose maxima are in log2 units, matching the main kernel.
         beam_tile, head, batch = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
         beam = beam_tile * 4 + thread // 32
@@ -1326,7 +1340,7 @@ class _GRPagedDecode:
             safe_max = row_max
             if row_max == -cutlass.Float32.inf:
                 safe_max = cutlass.Float32(0.0)
-            weight = cute.math.exp2((split_max - safe_max) * _LOG2_E)
+            weight = cute.math.exp2((split_max - safe_max))
             denominator = weight * split_sum
             for i in cutlass.range_constexpr(self.combine_group_bits):
                 denominator += cute.arch.shuffle_sync_bfly(denominator, offset=1 << i)
