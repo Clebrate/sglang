@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from math import gcd
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -234,6 +234,189 @@ class TestGRPagedAttention(unittest.TestCase):
 
 
 class TestGRPagedGraphMetadata(unittest.TestCase):
+    def test_provider_snapshot_survives_parent_padded_replay_view(self):
+        from sglang.srt.beam_search.gr_graph_inputs import GRPagedBeamGraphInputs
+
+        backend = graph_backend()
+        provider = GRPagedBeamGraphInputs(backend, 4, 3)
+        captured = provider.prepare_capture_inputs(4)
+        context = torch.zeros(17, 1, 2)
+        beam = torch.zeros(2, 4, 1, 2)
+        ancestry = torch.arange(4)[:, None].expand(4, 2).clone()
+        _, _, meta = layout(context, context, beam, beam, 16, ancestry)
+        # This CPU regression checks the provider/backend handoff, not GPU packing.
+        with patch(
+            "sglang.srt.beam_search.gr_graph_inputs._load_gr_graph_inputs"
+        ) as pack:
+            self.assertIs(provider.load_replay_inputs(meta), captured)
+        pack.__getitem__.return_value.assert_called_once()
+        self.assertIs(backend._loaded_beam_graph_inputs[0], meta)
+        pointers = [tensor.data_ptr() for tensor in captured.decode_views]
+        backend.load_beam_graph_inputs = Mock(
+            side_effect=AssertionError("provider inputs must not be copied twice")
+        )
+        backend.prepare_beam_graph_inputs = Mock(
+            side_effect=AssertionError("provider inputs must not be reset")
+        )
+        # The unmodified parent runner creates a padded view without .beam.
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=4,
+            beam=None,
+            gr_paged_metadata=meta,
+        )
+        for _ in range(2):
+            backend.forward_metadata = None
+            backend.context_lens = torch.tensor([-1])
+            backend.history_lens = torch.tensor([-1])
+            backend.init_forward_metadata_out_graph(batch)
+            self.assertIs(backend.forward_metadata, captured)
+            self.assertIs(backend.context_lens, captured.context_lens)
+            self.assertIs(backend.history_lens, captured.history_lens)
+            self.assertIs(batch.gr_paged_metadata, meta)
+            self.assertEqual(
+                [tensor.data_ptr() for tensor in captured.decode_views], pointers
+            )
+        backend.load_beam_graph_inputs.assert_not_called()
+        backend.prepare_beam_graph_inputs.assert_not_called()
+
+    def test_new_source_cannot_reuse_provider_snapshot(self):
+        from sglang.srt.beam_search.gr_graph_inputs import GRPagedBeamGraphInputs
+
+        backend = graph_backend()
+        legacy = backend.prepare_beam_graph_inputs(4, 3)
+        provider = GRPagedBeamGraphInputs(backend, 4, 3)
+        context = torch.zeros(17, 1, 2)
+        beam = torch.zeros(2, 4, 1, 2)
+        ancestry = torch.arange(4)[:, None].expand(4, 2).clone()
+        _, _, source = layout(context, context, beam, beam, 16, ancestry)
+        backend.bind_beam_graph_inputs(provider.snapshot, source=source)
+        backend.load_beam_graph_inputs = Mock(wraps=backend.load_beam_graph_inputs)
+        # Equal-valued metadata is still a new replay source, as is a new request.
+        equal_source = replace(source)
+        context = torch.zeros(33, 1, 2)
+        beam = torch.zeros(1, 4, 1, 2)
+        _, _, new_request = layout(context, context, beam, beam, 16, ancestry[:, :1])
+        for meta in (equal_source, new_request, source):
+            with self.subTest(context=meta.context_len, history=meta.step + 1):
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    batch_size=4,
+                    beam=None,
+                    gr_paged_metadata=meta,
+                )
+                backend.init_forward_metadata_out_graph(batch)
+                self.assertIs(backend.forward_metadata, legacy)
+                self.assertIsNot(backend.forward_metadata, provider.snapshot)
+                self.assertIsNone(backend._loaded_beam_graph_inputs)
+                self.assertEqual(backend.context_lens.tolist(), [meta.context_len])
+                self.assertEqual(backend.history_lens.tolist(), [meta.step + 1])
+                backend.load_beam_graph_inputs.assert_called_with(meta, 4)
+        self.assertEqual(backend.load_beam_graph_inputs.call_count, 3)
+
+    def test_capture_binds_nested_provider_snapshot_before_warmup(self):
+        from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
+        from sglang.srt.beam_search.gr_graph_inputs import GRPagedBeamGraphInputs
+
+        backend = graph_backend()
+        provider = GRPagedBeamGraphInputs(backend, 4, 3)
+        captured = provider.prepare_capture_inputs(4)
+        backend.prepare_beam_graph_inputs = Mock(
+            side_effect=AssertionError("capture must use the provider snapshot")
+        )
+        backend.load_beam_graph_inputs = Mock(
+            side_effect=AssertionError("capture has no runtime metadata to load")
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=4,
+            beam=BeamForwardInputs(gr_paged_metadata=captured),
+            gr_paged_metadata=None,
+        )
+        backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        self.assertIs(backend.forward_metadata, captured)
+        self.assertIs(backend.context_lens, captured.context_lens)
+        self.assertIs(backend.history_lens, captured.history_lens)
+        self.assertEqual(backend.context_lens.tolist(), [1])
+        self.assertEqual(backend.history_lens.tolist(), [0])
+        backend.prepare_beam_graph_inputs.assert_not_called()
+        backend.load_beam_graph_inputs.assert_not_called()
+
+    def test_only_native_beam_runner_attaches_gr_beam_inputs(self):
+        from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
+            BeamDecodeCudaGraphRunner,
+        )
+        from sglang.srt.beam_search.forward_inputs import build_beam_forward_inputs
+
+        meta = object()
+        batch = SimpleNamespace(gr_paged_metadata=meta)
+        runner = SimpleNamespace(decode_cuda_graph_runner=None)
+        with (
+            patch(
+                "sglang.srt.beam_search.forward_inputs.build_trie_row_levels",
+                return_value=None,
+            ),
+            patch(
+                "sglang.srt.beam_search.forward_inputs.shared_context_attention.build_metadata",
+                return_value=None,
+            ),
+        ):
+            self.assertIsNone(build_beam_forward_inputs(batch, runner))
+            runner.decode_cuda_graph_runner = BeamDecodeCudaGraphRunner.__new__(
+                BeamDecodeCudaGraphRunner
+            )
+            inputs = build_beam_forward_inputs(batch, runner)
+        self.assertIs(inputs.gr_paged_metadata, meta)
+        self.assertIsNone(inputs.trie_levels)
+        self.assertIsNone(inputs.attention_metadata)
+        self.assertIs(batch.gr_paged_metadata, meta)
+
+    def test_beam_graph_binds_loaded_inputs_without_loading_or_resetting_again(self):
+        backend = graph_backend()
+        captured = backend.prepare_beam_graph_inputs(4, 3)
+        context = torch.zeros(17, 1, 2)
+        beam = torch.zeros(2, 4, 1, 2)
+        ancestry = torch.arange(4)[:, None].expand(4, 2).clone()
+        _, _, meta = layout(context, context, beam, beam, 16, ancestry)
+        backend.load_beam_graph_inputs = Mock(wraps=backend.load_beam_graph_inputs)
+        self.assertIs(backend.load_beam_graph_inputs(meta, 4, 3), captured)
+        expected = [tensor.clone() for tensor in captured.decode_views]
+        pointers = [tensor.data_ptr() for tensor in captured.decode_views]
+        # The runner attaches the already loaded snapshot to its capture/replay view.
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, batch_size=4, gr_paged_metadata=captured
+        )
+        backend.prepare_beam_graph_inputs = Mock(
+            side_effect=AssertionError("loaded graph inputs must not be reset")
+        )
+        for in_capture in (True, False):
+            backend.context_lens = torch.tensor([-1])
+            backend.history_lens = torch.tensor([-1])
+            backend.init_forward_metadata_out_graph(batch, in_capture=in_capture)
+            self.assertIs(backend.forward_metadata, captured)
+            self.assertIs(backend.context_lens, captured.context_lens)
+            self.assertIs(backend.history_lens, captured.history_lens)
+            self.assertEqual(backend.context_lens.tolist(), [17])
+            self.assertEqual(backend.history_lens.tolist(), [2])
+            self.assertEqual(
+                [tensor.data_ptr() for tensor in captured.decode_views], pointers
+            )
+            for actual, before in zip(captured.decode_views, expected):
+                torch.testing.assert_close(actual, before)
+        backend.load_beam_graph_inputs.assert_called_once_with(meta, 4, 3)
+
+    def test_beam_graph_rejects_wrong_width_or_history_beyond_capacity(self):
+        backend = graph_backend()
+        backend.prepare_beam_graph_inputs(4, 2)
+        for width, steps in ((4, 3), (2, 2)):
+            with self.subTest(width=width, history=steps):
+                context = torch.zeros(17, 1, 2)
+                beam = torch.zeros(steps, width, 1, 2)
+                ancestry = torch.arange(width)[:, None].expand(width, steps).clone()
+                _, _, meta = layout(context, context, beam, beam, 16, ancestry)
+                with self.assertRaisesRegex(ValueError, "decode graph capacity"):
+                    backend.load_beam_graph_inputs(meta, 4, 2)
+
     def test_replay_refreshes_pages_ancestry_and_lengths_at_fixed_addresses(self):
         backend = graph_backend()
         batch = SimpleNamespace(
@@ -746,7 +929,7 @@ class TestCuTeGRPagedAttention(unittest.TestCase):
     def test_pages_and_tp_match_dense_oracle(self):
         for dim in (64, 128):
             for width in (2, 5, 17):
-                context_k = torch.randn(35, 4, dim).bfloat16()
+                context_k = torch.randn(257, 4, dim).bfloat16()
                 context_v = torch.randn_like(context_k)
                 beam_k = torch.randn(3, width, 4, dim).bfloat16()
                 beam_v = torch.randn_like(beam_k)
@@ -767,7 +950,7 @@ class TestCuTeGRPagedAttention(unittest.TestCase):
                         q[beam : beam + 1], k, v, dim**-0.5
                     )
                 q_cuda = q.cuda()
-                for page_size in (1, 4, 16, 32):
+                for page_size in (1, 4, 16, 32, 128):
                     key, value, meta = layout(
                         context_k, context_v, beam_k, beam_v, page_size, ancestry
                     )

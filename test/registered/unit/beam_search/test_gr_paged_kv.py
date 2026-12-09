@@ -351,16 +351,20 @@ class TestGRPagedKV(unittest.TestCase):
         group.gr_paged_kv = GRPagedKVState(3, 2, 3, 4)
         group.gr_paged_kv.reserve(allocator)
         group.gr_paged_kv.prepare_decode(torch.tensor([400, 401, 402]))
-        coordinator = BeamCoordinator(
-            model_config=None,
-            spec_algorithm=None,
-            dllm_enabled=False,
-            max_req_len=8192,
-            req_to_token_pool=SimpleNamespace(req_to_token=table),
-            token_to_kv_pool_allocator=allocator,
-            tree_cache=None,
-            future_map=None,
-        )
+        with patch(
+            "sglang.srt.beam_search.coordinator.get_beam_trie_config",
+            return_value=None,
+        ):
+            coordinator = BeamCoordinator(
+                model_config=None,
+                spec_algorithm=None,
+                dllm_enabled=False,
+                max_req_len=8192,
+                req_to_token_pool=SimpleNamespace(req_to_token=table),
+                token_to_kv_pool_allocator=allocator,
+                tree_cache=None,
+                future_map=None,
+            )
         with patch.object(BeamCoordinator, "_stash_next_tokens") as stash:
             coordinator._apply_survivors(
                 group, torch.tensor([7, 8]), torch.tensor([0, 0]), 1
@@ -407,21 +411,25 @@ class TestGRPagedKV(unittest.TestCase):
                     return_routed_experts=False,
                 )
                 allocator = PageAllocator(page_size, page_count)
-                coordinator = BeamCoordinator(
-                    model_config=SimpleNamespace(
-                        vocab_size=256, is_encoder_decoder=False
-                    ),
-                    spec_algorithm=SimpleNamespace(is_none=lambda: True),
-                    dllm_enabled=False,
-                    max_req_len=8192,
-                    req_to_token_pool=SimpleNamespace(size=64, device="cpu"),
-                    token_to_kv_pool_allocator=allocator,
-                    tree_cache=SimpleNamespace(
-                        supports_swa=lambda: False, supports_mamba=lambda: False
-                    ),
-                    future_map=None,
-                    gr_paged_enabled=enabled,
-                )
+                with patch(
+                    "sglang.srt.beam_search.coordinator.get_beam_trie_config",
+                    return_value=None,
+                ):
+                    coordinator = BeamCoordinator(
+                        model_config=SimpleNamespace(
+                            vocab_size=256, is_encoder_decoder=False
+                        ),
+                        spec_algorithm=SimpleNamespace(is_none=lambda: True),
+                        dllm_enabled=False,
+                        max_req_len=8192,
+                        req_to_token_pool=SimpleNamespace(size=64, device="cpu"),
+                        token_to_kv_pool_allocator=allocator,
+                        tree_cache=SimpleNamespace(
+                            supports_swa=lambda: False, supports_mamba=lambda: False
+                        ),
+                        future_map=None,
+                        gr_paged_enabled=enabled,
+                    )
                 values = {
                     "get_serving": SimpleNamespace(enable_gr=True),
                     "get_disagg": SimpleNamespace(disaggregation_mode="null"),
@@ -637,16 +645,20 @@ class TestGRPagedKV(unittest.TestCase):
         group.gr_paged_kv.reserve(allocator)
         req.beam_group = group
         pool = SimpleNamespace(free_rows=Mock(), req_to_token=torch.zeros(2, 32))
-        coordinator = BeamCoordinator(
-            model_config=None,
-            spec_algorithm=None,
-            dllm_enabled=False,
-            max_req_len=8192,
-            req_to_token_pool=pool,
-            token_to_kv_pool_allocator=allocator,
-            tree_cache=None,
-            future_map=None,
-        )
+        with patch(
+            "sglang.srt.beam_search.coordinator.get_beam_trie_config",
+            return_value=None,
+        ):
+            coordinator = BeamCoordinator(
+                model_config=None,
+                spec_algorithm=None,
+                dllm_enabled=False,
+                max_req_len=8192,
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=allocator,
+                tree_cache=None,
+                future_map=None,
+            )
         coordinator._num_live_groups = 1
         cache = Mock(req_to_token_pool=pool, token_to_kv_pool_allocator=allocator)
         send_abort = Mock()

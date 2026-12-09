@@ -5531,6 +5531,7 @@ class Scheduler(
                 self.future_map.stash(future_indices, payload)
             return
         if is_beam_only_batch(batch):
+            # Nothing was sampled; the coordinator relays every row.
             self.beam_coordinator.maybe_select_and_relay(
                 batch, batch_result, chunked_req=self.chunked_req
             )

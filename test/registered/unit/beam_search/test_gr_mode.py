@@ -138,18 +138,22 @@ class TestGRAdmission(CustomTestCase):
             return_sampling_mask=False,
             return_routed_experts=False,
         )
-        coordinator = BeamCoordinator(
-            model_config=SimpleNamespace(vocab_size=256, is_encoder_decoder=False),
-            spec_algorithm=SimpleNamespace(is_none=lambda: True),
-            dllm_enabled=False,
-            max_req_len=8192,
-            req_to_token_pool=SimpleNamespace(size=pool_size, device="cpu"),
-            token_to_kv_pool_allocator=None,
-            tree_cache=SimpleNamespace(
-                supports_swa=lambda: False, supports_mamba=lambda: False
-            ),
-            future_map=None,
-        )
+        with patch(
+            "sglang.srt.beam_search.coordinator.get_beam_trie_config",
+            return_value=None,
+        ):
+            coordinator = BeamCoordinator(
+                model_config=SimpleNamespace(vocab_size=256, is_encoder_decoder=False),
+                spec_algorithm=SimpleNamespace(is_none=lambda: True),
+                dllm_enabled=False,
+                max_req_len=8192,
+                req_to_token_pool=SimpleNamespace(size=pool_size, device="cpu"),
+                token_to_kv_pool_allocator=None,
+                tree_cache=SimpleNamespace(
+                    supports_swa=lambda: False, supports_mamba=lambda: False
+                ),
+                future_map=None,
+            )
         values = {
             "get_serving": SimpleNamespace(enable_gr=enabled),
             "get_disagg": SimpleNamespace(disaggregation_mode="null"),

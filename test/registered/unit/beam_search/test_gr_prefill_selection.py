@@ -21,16 +21,20 @@ class _Req(SimpleNamespace):
 
 class TestGRPrefillSelection(CustomTestCase):
     def make_coordinator(self):
-        return BeamCoordinator(
-            model_config=None,
-            spec_algorithm=None,
-            dllm_enabled=False,
-            max_req_len=8192,
-            req_to_token_pool=None,
-            token_to_kv_pool_allocator=None,
-            tree_cache=None,
-            future_map=None,
-        )
+        with patch(
+            "sglang.srt.beam_search.coordinator.get_beam_trie_config",
+            return_value=None,
+        ):
+            return BeamCoordinator(
+                model_config=None,
+                spec_algorithm=None,
+                dllm_enabled=False,
+                max_req_len=8192,
+                req_to_token_pool=SimpleNamespace(device="cpu"),
+                token_to_kv_pool_allocator=None,
+                tree_cache=None,
+                future_map=None,
+            )
 
     def prefill(self, logits, width, depth, *, enable_gr=True, stop_ids=()):
         group = BeamGroup(
@@ -44,7 +48,13 @@ class TestGRPrefillSelection(CustomTestCase):
         self.req = req
         group.leader = req
         coordinator = self.make_coordinator()
-        output = SimpleNamespace(beam=SimpleNamespace(leader_logits=logits))
+        output = SimpleNamespace(
+            beam=SimpleNamespace(
+                leader_logits=logits,
+                leader_normalizer=None,
+                tail_normalizer=None,
+            )
+        )
         with (
             patch(
                 "sglang.srt.beam_search.coordinator.get_serving",
@@ -148,7 +158,7 @@ class TestGRPrefillSelection(CustomTestCase):
             "sglang.srt.beam_search.coordinator.get_serving",
             return_value=SimpleNamespace(enable_gr=True),
         ):
-            coordinator._select_group(group, scores, tokens, tick=1)
+            coordinator.select_group(group, scores, tokens, tick=1)
         group.commit_pending()
         results = group.finalize()
         self.assertEqual(

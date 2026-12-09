@@ -48,18 +48,22 @@ def records(roots=(0, 2, 5), depth=3):
 
 
 def coordinator():
-    return BeamCoordinator(
-        model_config=SimpleNamespace(vocab_size=8, is_encoder_decoder=False),
-        spec_algorithm=SimpleNamespace(is_none=lambda: True),
-        dllm_enabled=False,
-        max_req_len=8192,
-        req_to_token_pool=SimpleNamespace(size=64, device="cpu"),
-        token_to_kv_pool_allocator=None,
-        tree_cache=SimpleNamespace(
-            supports_swa=lambda: False, supports_mamba=lambda: False
-        ),
-        future_map=None,
-    )
+    with patch(
+        "sglang.srt.beam_search.coordinator.get_beam_trie_config",
+        return_value=None,
+    ):
+        return BeamCoordinator(
+            model_config=SimpleNamespace(vocab_size=8, is_encoder_decoder=False),
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            dllm_enabled=False,
+            max_req_len=8192,
+            req_to_token_pool=SimpleNamespace(size=64, device="cpu"),
+            token_to_kv_pool_allocator=None,
+            tree_cache=SimpleNamespace(
+                supports_swa=lambda: False, supports_mamba=lambda: False
+            ),
+            future_map=None,
+        )
 
 
 class TestGRCatalog(CustomTestCase):
@@ -218,6 +222,30 @@ class TestGRCatalog(CustomTestCase):
                         self.assertEqual(req.beam_group.catalog_nodes.tolist(), [0])
                         self.assertEqual(req.beam_group.num_return, 4)
 
+    def test_admission_rejects_catalog_with_model_native_trie(self):
+        c = coordinator()
+        c.trie_constraint = object()
+        req = _Req(
+            sampling_params=SamplingParams(
+                beam_width=4,
+                n=4,
+                max_new_tokens=3,
+                custom_params={"gr_catalog": "items"},
+            )
+        )
+        with (
+            patch(
+                "sglang.srt.beam_search.coordinator.get_serving",
+                return_value=SimpleNamespace(enable_gr=True),
+            ),
+            patch("sglang.srt.beam_search.coordinator.get_catalog") as load,
+        ):
+            error = c.validate_and_init(req, None)
+        self.assertIn("gr_catalog", error)
+        self.assertIn("trie", error)
+        self.assertFalse(hasattr(req, "beam_group"))
+        load.assert_not_called()
+
     def test_device_mask_nodes_and_legal_normalization(self):
         catalog = DeviceItemCatalog(ItemCatalog.from_records(records(), 8), "cpu")
         nodes = catalog.initial_nodes()
@@ -263,7 +291,7 @@ class TestGRCatalog(CustomTestCase):
             paths = [old_paths[parent] + (t,) for _, parent, t in selected]
             scores = [v for v, _, _ in selected]
             vals, toks = cat.topk(logits, group.catalog_nodes, width, prefill=step == 0)
-            c._select_group(
+            c.select_group(
                 group, vals, toks, step + 1, preserve_prefill_order=step == 0
             )
             # Commit is delayed until after selection, like the real scheduler.
@@ -284,7 +312,7 @@ class TestGRCatalog(CustomTestCase):
         for tick in (1, 2, 3):
             logits = torch.zeros(group.catalog_nodes.numel(), 8)
             vals, toks = cat.topk(logits, group.catalog_nodes, 3, prefill=tick == 1)
-            c._select_group(group, vals, toks, tick, preserve_prefill_order=tick == 1)
+            c.select_group(group, vals, toks, tick, preserve_prefill_order=tick == 1)
             if tick == 2:
                 final_nodes = group.catalog_nodes.clone()
         # The overshoot never moves trie nodes onto terminal leaves.
@@ -328,7 +356,7 @@ class TestGRCatalog(CustomTestCase):
         vals, toks = group.catalog.topk(
             torch.full((1, 8), float("nan")), group.catalog_nodes, 2, prefill=True
         )
-        coordinator()._select_group(group, vals, toks, 1, preserve_prefill_order=True)
+        coordinator().select_group(group, vals, toks, 1, preserve_prefill_order=True)
         self.assertTrue(group.commit_pending(1))
         self.assertIn("non-finite", group.leader.to_finish.message)
         self.assertEqual(group.completed, [])

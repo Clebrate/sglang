@@ -40,6 +40,8 @@ class _DecodeMetadata:
     page_size: int
     beam_width: int
     decode_views: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    context_lens: torch.Tensor
+    history_lens: torch.Tensor
     decode_workspace: dict = field(default_factory=dict)
 
 
@@ -158,63 +160,106 @@ class GRPagedAttentionBackend(AttentionBackend):
             self.init_cuda_graph_state(batch.batch_size, batch.batch_size)
         self.init_forward_metadata_out_graph(batch, in_capture=True)
 
-    def init_forward_metadata_out_graph(self, batch, in_capture=False):
-        if not batch.forward_mode.is_decode():
-            return self.init_forward_metadata(batch)
-        bs = batch.batch_size
+    def prepare_beam_graph_inputs(self, graph_size, max_history_len):
+        """Return fixed views over the existing decode graph buffers."""
         metadata = self._cuda_graph_metadata
-        if bs > self._cuda_graph_ancestors.shape[1]:
+        if graph_size > self._cuda_graph_ancestors.shape[1]:
             raise ValueError("GR beam width exceeds the decode graph capacity")
-        if bs not in metadata:
-            metadata[bs] = _DecodeMetadata(
+        if not 0 < max_history_len <= self._cuda_graph_ancestors.shape[2]:
+            raise ValueError("GR history exceeds the decode graph capacity")
+        if graph_size not in metadata:
+            metadata[graph_size] = _DecodeMetadata(
                 page_size=self.page_size,
-                beam_width=bs,
+                beam_width=graph_size,
                 decode_views=(
                     self._cuda_graph_pages,
                     self._cuda_graph_beam_pages[
-                        :, :, : (bs + self.page_size - 1) // self.page_size
+                        :, :, : (graph_size + self.page_size - 1) // self.page_size
                     ],
-                    self._cuda_graph_ancestors[:, :bs],
+                    self._cuda_graph_ancestors[:, :graph_size],
                 ),
+                context_lens=self._cuda_graph_lengths[:1],
+                history_lens=self._cuda_graph_lengths[1:],
             )
-        if in_capture:
-            self._cuda_graph_lengths.fill_(1)
-            self._cuda_graph_lengths[1] = 0
-            self._cuda_graph_pages[0, 0] = 0
-            self._cuda_graph_beam_pages[0, 0, 0] = 0
-            self._cuda_graph_ancestors[0, :bs, 0].zero_()
-        else:
+        self._cuda_graph_lengths.fill_(1)
+        self._cuda_graph_lengths[1] = 0
+        self._cuda_graph_pages[0, 0] = 0
+        self._cuda_graph_beam_pages[0, 0, 0] = 0
+        self._cuda_graph_ancestors[0, :graph_size, 0].zero_()
+        return metadata[graph_size]
+
+    def load_beam_graph_inputs(self, meta, graph_size, max_history_len=None):
+        """Refresh the fixed addressing snapshot once before graph replay."""
+        if meta is None or meta.page_size != self.page_size:
+            raise ValueError("gr_paged decode requires matching GR page metadata")
+        captured = self._cuda_graph_metadata.get(graph_size)
+        if captured is None:
+            captured = self.prepare_beam_graph_inputs(
+                graph_size,
+                self._cuda_graph_ancestors.shape[2]
+                if max_history_len is None
+                else max_history_len,
+            )
+        history_len = meta.step + 1
+        width = meta.beam_width
+        pages, beam_pages, ancestors = captured.decode_views
+        if (
+            width > graph_size
+            or history_len > ancestors.shape[2]
+            or (
+                max_history_len is not None
+                and (width != graph_size or history_len > max_history_len)
+            )
+            or meta.context_len > self.req_to_token_pool.max_context_len
+        ):
+            raise ValueError("GR metadata exceeds the decode graph capacity")
+        pages[0, : meta.context_pages.numel()].copy_(meta.context_pages)
+        beam_pages[0, :history_len, : meta.beam_pages.shape[1]].copy_(
+            meta.beam_pages[:history_len]
+        )
+        ancestors[0, :width, :history_len].copy_(meta.topk_indices)
+        if width < graph_size:
+            ancestors[0, width:, :history_len].zero_()
+        pin = is_pin_memory_available(pages.device)
+        self._cuda_graph_lengths.copy_(
+            torch.tensor(
+                [meta.context_len, history_len], dtype=torch.int32, pin_memory=pin
+            ),
+            non_blocking=pin,
+        )
+        return captured
+
+    def bind_beam_graph_inputs(self, metadata, *, source=None):
+        """Install a graph snapshot and remember which replay source loaded it."""
+        if source is not None:
+            self._loaded_beam_graph_inputs = (source, metadata)
+        self.forward_metadata = metadata
+        self.context_lens = metadata.context_lens
+        self.history_lens = metadata.history_lens
+
+    def init_forward_metadata_out_graph(self, batch, in_capture=False):
+        if not batch.forward_mode.is_decode():
+            return self.init_forward_metadata(batch)
+        beam = getattr(batch, "beam", None)
+        meta = getattr(beam, "gr_paged_metadata", None)
+        if meta is None:
             meta = batch.gr_paged_metadata
-            if meta is None or meta.page_size != self.page_size:
-                raise ValueError("gr_paged decode requires matching GR page metadata")
-            history_len = meta.step + 1
-            width = meta.beam_width
-            pages, beam_pages, ancestors = metadata[bs].decode_views
-            if (
-                width > bs
-                or history_len > ancestors.shape[2]
-                or meta.context_len > self.req_to_token_pool.max_context_len
-            ):
-                raise ValueError("GR metadata exceeds the decode graph capacity")
-            pages[0, : meta.context_pages.numel()].copy_(meta.context_pages)
-            beam_pages[0, :history_len, : meta.beam_pages.shape[1]].copy_(
-                meta.beam_pages[:history_len]
+        loaded = getattr(self, "_loaded_beam_graph_inputs", None)
+        if not in_capture and loaded is not None and loaded[0] is meta:
+            self.bind_beam_graph_inputs(loaded[1])
+            return
+        self._loaded_beam_graph_inputs = None
+        if not isinstance(meta, _DecodeMetadata):
+            capacity = self._cuda_graph_ancestors.shape[2]
+            meta = (
+                self.prepare_beam_graph_inputs(batch.batch_size, capacity)
+                if in_capture
+                else self.load_beam_graph_inputs(meta, batch.batch_size)
             )
-            ancestors[0, :width, :history_len].copy_(meta.topk_indices)
-            if width < bs:
-                ancestors[0, width:, :history_len].zero_()
-            pin = is_pin_memory_available(pages.device)
-            self._cuda_graph_lengths.copy_(
-                torch.tensor(
-                    [meta.context_len, history_len], dtype=torch.int32, pin_memory=pin
-                ),
-                non_blocking=pin,
-            )
-        self.forward_metadata = metadata[bs]
-        self.context_lens = self._cuda_graph_lengths[:1]
-        self.history_lens = self._cuda_graph_lengths[1:]
+        self.bind_beam_graph_inputs(meta)
 
     def init_forward_metadata(self, batch):
+        self._loaded_beam_graph_inputs = None
         if batch.forward_mode.is_decode():
             meta = batch.gr_paged_metadata
             if meta is None or meta.page_size != self.page_size:

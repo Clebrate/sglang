@@ -11,7 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Beam member rows riding a decode batch: layout, append/strip, retract.
+"""Beam helpers over ScheduleBatch: member-row tail layout, append/strip, retract,
+beam-only check.
 
 Everything here mutates or reads ScheduleBatch, but lives outside it so the
 batch class carries only the beam_tail field and one-line hook calls.
@@ -23,6 +24,8 @@ from typing import TYPE_CHECKING, Any, List, NamedTuple
 
 import msgspec
 import torch
+
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
@@ -66,21 +69,12 @@ def append_beam_tail(batch: ScheduleBatch) -> None:
     if not entries:
         return
 
-    leader_idx_cpu = torch.tensor(
-        leader_idx,
-        dtype=torch.int64,
-        pin_memory=torch.device(batch.device).type == "cuda",
-    )
-    widths_cpu = torch.tensor(
-        widths,
-        dtype=torch.int64,
-        pin_memory=torch.device(batch.device).type == "cuda",
-    )
-    leader_idx_dev = leader_idx_cpu.to(batch.device, non_blocking=True)
-    widths_dev = widths_cpu.to(batch.device, non_blocking=True)
+    leader_idx_dev = async_h2d(leader_idx, dtype=torch.int64, device=batch.device)
+    widths_dev = async_h2d(widths, dtype=torch.int64, device=batch.device)
 
     batch.req_pool_indices = torch.cat([batch.req_pool_indices, *tails])
     batch.req_pool_indices_cpu = torch.cat([batch.req_pool_indices_cpu, *tails_cpu])
+    # output_size avoids a device-to-host read of the repeat counts (overlap host sync).
     batch.seq_lens = torch.cat(
         [
             batch.seq_lens,
@@ -90,12 +84,12 @@ def append_beam_tail(batch: ScheduleBatch) -> None:
         ]
     )
     if batch.seq_lens_cpu is not None:
+        leader_idx_cpu = torch.tensor(leader_idx, dtype=torch.int64)
+        widths_cpu = torch.tensor(widths, dtype=torch.int64)
         batch.seq_lens_cpu = torch.cat(
             [
                 batch.seq_lens_cpu,
-                torch.repeat_interleave(
-                    batch.seq_lens_cpu[leader_idx_cpu], widths_cpu, output_size=t
-                ),
+                torch.repeat_interleave(batch.seq_lens_cpu[leader_idx_cpu], widths_cpu),
             ]
         )
     batch.orig_seq_lens = torch.cat(
@@ -132,7 +126,8 @@ def strip_beam_tail(batch: ScheduleBatch) -> None:
 
 
 def beam_launch_complete(req: Req) -> bool:
-    """Exclude groups whose terminal selection is awaiting an overlap commit."""
+    """A launch-complete group leaves the batch: the overlap scheduler would
+    otherwise run a forward for a group with no step left."""
     group = req.beam_group
     return group is not None and group.launch_complete()
 
@@ -144,6 +139,7 @@ def num_beam_member_rows(reqs) -> int:
 
 
 def is_beam_only_batch(batch: ScheduleBatch) -> bool:
+    """Every reqs-aligned row is a beam leader, so the sampler has no reader."""
     tail = batch.beam_tail
     if tail is not None:
         return len(tail.entries) == tail.num_base_rows
@@ -163,3 +159,9 @@ def beam_retraction_order(sorted_indices: List[int], reqs: List[Req]) -> List[in
     return [i for i in sorted_indices if reqs[i].beam_group is not None] + [
         i for i in sorted_indices if reqs[i].beam_group is None
     ]
+
+
+def beam_decode_budget(req: Req, normal_budget: int) -> int:
+    group = req.beam_group
+    beam_budget = None if group is None else group.decode_slot_budget()
+    return normal_budget if beam_budget is None else beam_budget
