@@ -341,8 +341,8 @@ class GRPagedAttentionBackend(AttentionBackend):
                 raise ValueError("gr_paged requires a nonempty prefill suffix")
             page_rows = [
                 self.req_to_token_pool.req_to_token[
-                    batch.req_pool_indices[b], : length : self.page_size
-                ]
+                    batch.req_pool_indices[b : b + 1], : length : self.page_size
+                ].squeeze(0)
                 // self.page_size
                 for b, length in enumerate(context_lens)
             ]

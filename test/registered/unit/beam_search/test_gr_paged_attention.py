@@ -947,6 +947,59 @@ class TestCuTeGRPagedAttention(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(17)
 
+    def test_split_one_output_with_transposed_head_and_dim(self):
+        width, heads, kv_heads, steps = 17, 4, 2, 2
+        for dim in (64, 128):
+            context_k = torch.randn(35, kv_heads, dim).bfloat16()
+            context_v = torch.randn_like(context_k)
+            beam_k = torch.randn(steps, width, kv_heads, dim).bfloat16()
+            beam_v = torch.randn_like(beam_k)
+            ancestry = torch.stack((torch.arange(width) // 2, torch.arange(width)), 1)
+            query = torch.randn(width, heads, dim).bfloat16()
+            expected = torch.empty_like(query)
+            for beam in range(width):
+                k = torch.cat((context_k, beam_k[torch.arange(steps), ancestry[beam]]))
+                v = torch.cat((context_v, beam_v[torch.arange(steps), ancestry[beam]]))
+                expected[beam : beam + 1] = dense_attention(
+                    query[beam : beam + 1], k, v, dim**-0.5
+                )
+            queries = (
+                query.cuda(),
+                query.transpose(1, 2).contiguous().cuda().transpose(1, 2),
+            )
+            self.assertNotEqual(queries[1].stride(-1), 1)
+            for page_size in (1, 128):
+                key, value, meta = layout(
+                    context_k, context_v, beam_k, beam_v, page_size, ancestry
+                )
+                inputs = dict(
+                    key_pool=key.cuda(),
+                    value_pool=value.cuda(),
+                    context_pages=meta.context_pages.cuda().unsqueeze(0),
+                    beam_pages=meta.beam_pages.cuda().unsqueeze(0),
+                    ancestor_columns=meta.topk_indices.cuda().unsqueeze(0),
+                    context_lens=torch.tensor([35], dtype=torch.int32, device="cuda"),
+                    history_lens=torch.tensor(
+                        [steps], dtype=torch.int32, device="cuda"
+                    ),
+                    page_size=page_size,
+                    scale=dim**-0.5,
+                )
+                for q in queries:
+                    with self.subTest(dim=dim, page_size=page_size, stride=q.stride()):
+                        actual = gr_paged_decode_attention(q.unsqueeze(0), **inputs)
+                        self.assertEqual(actual.stride(-1), q.stride(-1))
+                        torch.testing.assert_close(
+                            actual.squeeze(0).cpu(), expected, atol=0.002, rtol=0.008
+                        )
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            output = gr_paged_decode_attention(q.unsqueeze(0), **inputs)
+                        graph.replay()
+                        torch.testing.assert_close(
+                            output.squeeze(0).cpu(), expected, atol=0.002, rtol=0.008
+                        )
+
     def test_batched_backend_and_native_graph_match_independent_groups(self):
         from sglang.srt.beam_search.gr_graph_inputs import GRPagedBeamGraphInputs
 

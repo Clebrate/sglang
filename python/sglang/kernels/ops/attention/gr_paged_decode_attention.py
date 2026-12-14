@@ -865,11 +865,38 @@ class _GRPagedDecode:
                 if beam < q.shape[1]:
                     if cutlass.const_expr(self.num_splits == 1):
                         inv_sum = cutlass.Float32(1.0) / row_sum[r]
-                        for c in cutlass.range_constexpr(num_output_columns):
-                            dim = output_coordinates_mn[r, c][1]
-                            out[batch, beam, head, dim] = cutlass.BFloat16(
-                                accum_mn[r, c] * inv_sum
+                        if cutlass.const_expr(out.stride[3] == 1):
+                            store_atom = cute.make_copy_atom(
+                                cute.nvgpu.CopyUniversalOp(),
+                                cutlass.BFloat16,
+                                num_bits_per_copy=32,
                             )
+                            for c in cutlass.range_constexpr(num_output_columns // 2):
+                                column = c * 2
+                                dim = output_coordinates_mn[r, column][1]
+                                src = cute.make_rmem_tensor((2,), cutlass.BFloat16)
+                                src[0] = cutlass.BFloat16(accum_mn[r, column] * inv_sum)
+                                src[1] = cutlass.BFloat16(
+                                    accum_mn[r, column + 1] * inv_sum
+                                )
+                                dst = cute.make_tensor(
+                                    cute.make_ptr(
+                                        cutlass.BFloat16,
+                                        cute.domain_offset(
+                                            (batch, beam, head, dim), out
+                                        ).iterator.toint(),
+                                        cute.AddressSpace.gmem,
+                                        assumed_align=4,
+                                    ),
+                                    cute.make_layout((2,), stride=(1,)),
+                                )
+                                cute.copy(store_atom, src, dst)
+                        else:
+                            for c in cutlass.range_constexpr(num_output_columns):
+                                dim = output_coordinates_mn[r, c][1]
+                                out[batch, beam, head, dim] = cutlass.BFloat16(
+                                    accum_mn[r, c] * inv_sum
+                                )
                     else:
                         if quad_lane == 0:
                             partials[batch, beam, head, split, 0] = row_max[r]
