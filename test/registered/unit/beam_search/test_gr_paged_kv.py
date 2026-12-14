@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.beam_search.paged_kv import GRPagedKVState
+from sglang.srt.beam_search.paged_kv import GRPagedBatchMetadata, GRPagedKVState
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
@@ -61,6 +61,52 @@ def context_locations(length, page_size):
 
 
 class TestGRPagedKV(unittest.TestCase):
+    def test_batched_metadata_preserves_each_group_and_flat_row_order(self):
+        batch, width, page_size = 8, 3, 4
+        allocator = PageAllocator(page_size)
+        states, groups = [], []
+        for b in range(batch):
+            context_len, steps = 3 + b, 1 + b % 3
+            state = GRPagedKVState(context_len, width, 4, page_size)
+            state.reserve(allocator)
+            states.append(state)
+            context = context_locations(context_len, page_size) + b * 4096
+            for step in range(steps):
+                if step:
+                    state.advance(torch.tensor([1, 1, 0]))
+                meta = state.prepare_decode(context)
+            groups.append(meta)
+
+        metadata = GRPagedBatchMetadata.from_groups(groups)
+        self.assertEqual((metadata.batch_size, metadata.beam_width), (batch, width))
+        self.assertIs(GRPagedBatchMetadata.from_groups(groups[:1]), groups[0])
+        expected_rows = torch.tensor(
+            [[b, batch + 2 * b, batch + 2 * b + 1] for b in range(batch)]
+        )
+        torch.testing.assert_close(metadata.row_indices, expected_rows)
+        grouped_slots = metadata.out_cache_loc[expected_rows]
+        pages, beam_pages, ancestors = metadata.decode_views
+        for b, group in enumerate(groups):
+            steps = group.step + 1
+            torch.testing.assert_close(grouped_slots[b], group.out_cache_loc)
+            torch.testing.assert_close(
+                pages[b, : group.context_pages.numel()], group.context_pages
+            )
+            torch.testing.assert_close(beam_pages[b, :steps], group.beam_pages[:steps])
+            torch.testing.assert_close(ancestors[b, :, :steps], group.topk_indices)
+            self.assertEqual(torch.count_nonzero(ancestors[b, :, steps:]), 0)
+            self.assertEqual(torch.count_nonzero(beam_pages[b, steps:]), 0)
+        with self.assertRaisesRegex(ValueError, "at least one group"):
+            GRPagedBatchMetadata.from_groups(())
+        other = GRPagedKVState(3, width + 1, 2, page_size)
+        other.reserve(allocator)
+        with self.assertRaisesRegex(ValueError, "common page size and beam width"):
+            GRPagedBatchMetadata.from_groups(
+                (groups[0], other.prepare_decode(context_locations(3, page_size)))
+            )
+        for state in [*states, other]:
+            state.release(allocator.free)
+
     def test_final_survivors_record_ready_after_stashing_tokens(self):
         from sglang.srt.beam_search.coordinator import BeamCoordinator
 
@@ -466,6 +512,57 @@ class TestGRPagedKV(unittest.TestCase):
                     self.assertTrue(req.beam_group.gr_paged_kv.released)
                     self.assertEqual(allocator.frees, [])
 
+    def test_batched_arena_reservation_rolls_back_all_groups(self):
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+        for fail_second in (False, True):
+            with self.subTest(fail_second=fail_second):
+                allocator = PageAllocator(16)
+                before = allocator.available_size()
+                states = [GRPagedKVState(17, 17, 3, 16) for _ in range(2)]
+                total_slots = sum(state.arena_slots for state in states)
+                batch = SimpleNamespace(
+                    reqs=[
+                        SimpleNamespace(beam_group=SimpleNamespace(gr_paged_kv=state))
+                        for state in states
+                    ],
+                    tree_cache=object(),
+                    token_to_kv_pool_allocator=allocator,
+                )
+                with ExitStack() as stack:
+                    evict = stack.enter_context(
+                        patch(
+                            "sglang.srt.managers.schedule_batch.evict_from_tree_cache"
+                        )
+                    )
+                    stack.enter_context(
+                        patch("torch.distributed.is_initialized", return_value=False)
+                    )
+                    if fail_second:
+                        stack.enter_context(
+                            patch.object(
+                                states[1], "reserve", side_effect=MemoryError("full")
+                            )
+                        )
+                        with self.assertRaisesRegex(MemoryError, "every TP rank"):
+                            ScheduleBatch._reserve_gr_paged_arena(batch)
+                        self.assertTrue(all(state.released for state in states))
+                        self.assertTrue(
+                            all(state.reserved_slots == 0 for state in states)
+                        )
+                    else:
+                        ScheduleBatch._reserve_gr_paged_arena(batch)
+                        self.assertTrue(all(state.has_reservation for state in states))
+                        self.assertEqual(
+                            allocator.available_size(), before - total_slots
+                        )
+                        for state in states:
+                            state.release(allocator.free)
+                    evict.assert_called_once_with(batch.tree_cache, total_slots)
+                self.assertEqual(allocator.available_size(), before)
+                self.assertEqual(len(allocator.allocations), 1 if fail_second else 2)
+                self.assertEqual(len(allocator.frees), 1 if fail_second else 2)
+
     def test_tp_reservation_agreement_rolls_back_successful_peer(self):
         from sglang.srt.managers.schedule_batch import ScheduleBatch
 
@@ -580,6 +677,7 @@ class TestGRPagedKV(unittest.TestCase):
                     _lock_node=lambda node: nullcontext(),
                     rem_total_tokens=free_slots,
                     rem_input_tokens=128,
+                    budget_state=lambda: AddReqResult.CONTINUE,
                 )
                 admitted = []
 
@@ -598,18 +696,31 @@ class TestGRPagedKV(unittest.TestCase):
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
                     self.assertEqual(admitted, [])
                 else:
-                    self.assertEqual(result, AddReqResult.OTHER)
+                    self.assertEqual(result, AddReqResult.CONTINUE)
                     self.assertEqual(admitted, [req])
-                    # A second queued request cannot join this forward.
+                    # Another same-width group may join the forward.
                     PrefillAdder._add_gr_paged_req(adder, req)
-                    self.assertEqual(admitted, [req])
+                    self.assertEqual(admitted, [req, req])
                 self.assertFalse(state.has_reservation)
             adder.can_run_list = []
             admitted.clear()
-            adder.running_batch.reqs = [SimpleNamespace(finished=lambda: False)]
+            adder.running_batch.reqs = [
+                SimpleNamespace(beam_group=None, finished=lambda: False)
+            ]
             PrefillAdder._add_gr_paged_req(adder, req)
             self.assertEqual(admitted, [])
-            adder.running_batch.reqs = [SimpleNamespace(finished=lambda: True)]
+            different_width = SimpleNamespace(
+                beam_group=SimpleNamespace(
+                    gr_paged_kv=GRPagedKVState(17, 32, depth, 16)
+                ),
+                finished=lambda: False,
+            )
+            adder.running_batch.reqs = [different_width]
+            PrefillAdder._add_gr_paged_req(adder, req)
+            self.assertEqual(admitted, [])
+            adder.running_batch.reqs = [
+                SimpleNamespace(beam_group=None, finished=lambda: True)
+            ]
             PrefillAdder._add_gr_paged_req(adder, req)
             self.assertEqual(admitted, [req])
 

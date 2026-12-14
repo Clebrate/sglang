@@ -398,13 +398,18 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         if captured_sizes:
             logger.info(
                 "Beam decode graphs captured for %s rows (compact trie head %s, "
-                "shared-context attention %s).",
+                "shared-context attention %s, GR paged attention %s).",
                 captured_sizes,
                 "on" if graph_inputs.trie_levels_input is not None else "off",
                 "on" if graph_inputs.shared_context_input is not None else "off",
+                "on" if graph_inputs.gr_paged_input is not None else "off",
             )
         else:
-            width = graph_inputs.shared_context_input.config.beam_width
+            width = (
+                graph_inputs.shared_context_input.config.beam_width
+                if graph_inputs.shared_context_input is not None
+                else graph_inputs.gr_paged_input.beam_width
+            )
             logger.warning(
                 "SGLANG_ENABLE_BEAM_DECODE_GRAPH is set, but no decode graph size "
                 "in %s holds a beam graph, so all-beam batches run eagerly. With "

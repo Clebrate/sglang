@@ -6,7 +6,6 @@ import torch
 import triton
 import triton.language as tl
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -81,10 +80,10 @@ def _load_gr_graph_inputs(
 
 
 class GRPagedBeamGraphInputs:
-    """One fixed group; only integer addressing metadata is copied at replay.
+    """Fixed-width groups; only integer addressing metadata is copied at replay.
 
     Page IDs and ancestry columns retain the production GR kernel protocol.
-    The buffer contains int64 context pages, beam pages and beam-coalesced
+    Each group record contains int64 context pages, beam pages and beam-coalesced
     ancestry, followed by two int32 runtime lengths. Actual K/V is never moved.
     """
 
@@ -115,7 +114,10 @@ class GRPagedBeamGraphInputs:
                 BeamDecodeCudaGraphRunner.decode_graph_gather_requirements(model_runner)
             ),
         )
-        if width > max_rows or width not in capture_bs:
+        group_sizes = [
+            size for size in capture_bs if size <= max_rows and size % width == 0
+        ]
+        if not group_sizes:
             logger.warning(
                 "GR beam width %d is not in decode capture sizes %s; "
                 "GR beam requests run eagerly with this runner.",
@@ -123,98 +125,147 @@ class GRPagedBeamGraphInputs:
                 capture_bs,
             )
             return None
-        return cls(model_runner.attn_backend, width, capacity - 1)
+        return cls(
+            model_runner.attn_backend,
+            width,
+            capacity - 1,
+            max_groups=max(group_sizes) // width,
+        )
 
-    def __init__(self, backend, beam_width, max_history_len):
-        from sglang.srt.layers.attention.gr_paged_backend import _DecodeMetadata
-
+    def __init__(self, backend, beam_width, max_history_len, *, max_groups=1):
         self.backend = backend
         self.beam_width = beam_width
         self.max_history_len = max_history_len
+        self.max_groups = max_groups
         self.page_size = backend.page_size
         self.max_context_len = backend.req_to_token_pool.max_context_len
-        if min(beam_width, max_history_len, self.page_size, self.max_context_len) <= 0:
+        if (
+            min(
+                beam_width,
+                max_history_len,
+                max_groups,
+                self.page_size,
+                self.max_context_len,
+            )
+            <= 0
+        ):
             raise ValueError("GR beam graph dimensions must be positive")
         self.context_capacity = triton.cdiv(self.max_context_len, self.page_size)
         self.pages_per_step = triton.cdiv(beam_width, self.page_size)
         beam_count = max_history_len * self.pages_per_step
         ancestor_count = beam_width * max_history_len
         self.address_count = self.context_capacity + beam_count + ancestor_count
+        self.group_bytes = self.address_count * 8 + 8
         self.buffer = torch.empty(
-            self.address_count * 8 + 8,
+            max_groups * self.group_bytes,
             dtype=torch.uint8,
             device=backend.req_to_token_pool.req_to_token.device,
         )
-        addresses = self.buffer[: self.address_count * 8].view(torch.int64)
-        pages = addresses[: self.context_capacity].view(1, self.context_capacity)
+        self._row_indices = torch.arange(
+            max_groups * beam_width, device=self.buffer.device
+        ).view(max_groups, beam_width)
+        self._snapshots = {}
+        self.snapshot = self._snapshot(1)
+
+    def _snapshot(self, num_groups):
+        from sglang.srt.layers.attention.gr_paged_backend import _DecodeMetadata
+
+        if num_groups in self._snapshots:
+            return self._snapshots[num_groups]
+        records = self.buffer[: num_groups * self.group_bytes].view(
+            num_groups, self.group_bytes
+        )
+        addresses = records[:, : self.address_count * 8].view(torch.int64)
+        pages = addresses[:, : self.context_capacity]
+        beam_count = self.max_history_len * self.pages_per_step
         beam_end = self.context_capacity + beam_count
-        beam_pages = addresses[self.context_capacity : beam_end].view(
-            1, max_history_len, self.pages_per_step
+        beam_pages = addresses[:, self.context_capacity : beam_end].view(
+            num_groups, self.max_history_len, self.pages_per_step
         )
-        ancestors = addresses[beam_end:].as_strided(
-            (1, beam_width, max_history_len),
-            (beam_width * max_history_len, 1, beam_width),
+        ancestors = addresses[:, beam_end:].as_strided(
+            (num_groups, self.beam_width, self.max_history_len),
+            (self.group_bytes // 8, 1, self.beam_width),
         )
-        lengths = self.buffer[self.address_count * 8 :].view(torch.int32)
-        self.snapshot = _DecodeMetadata(
+        lengths = records[:, self.address_count * 8 :].view(torch.int32)
+        snapshot = _DecodeMetadata(
             page_size=self.page_size,
-            beam_width=beam_width,
+            beam_width=self.beam_width,
             decode_views=(pages, beam_pages, ancestors),
-            context_lens=lengths[:1],
-            history_lens=lengths[1:],
+            context_lens=lengths[:, 0],
+            history_lens=lengths[:, 1],
+            row_indices=None if num_groups == 1 else self._row_indices[:num_groups],
         )
+        self._snapshots[num_groups] = snapshot
+        return snapshot
 
     def can_capture(self, size):
-        return size == self.beam_width
+        return (
+            0 < size <= self.max_groups * self.beam_width
+            and size % self.beam_width == 0
+        )
 
     def prepare_capture_inputs(self, size):
         if not self.can_capture(size):
-            raise ValueError("GR beam graph requires its exact fixed width")
+            raise ValueError("GR beam graph requires complete fixed-width groups")
+        snapshot = self._snapshot(size // self.beam_width)
         self.buffer.zero_()
-        self.snapshot.context_lens.fill_(1)
-        return self.snapshot
+        snapshot.context_lens.fill_(1)
+        if snapshot.row_indices is not None:
+            torch.arange(size, out=snapshot.row_indices.view(-1))
+        return snapshot
 
     def can_replay(self, meta, *, graph_size):
-        if meta is None or graph_size != self.beam_width:
+        if (
+            meta is None
+            or not self.can_capture(graph_size)
+            or graph_size != meta.batch_size * self.beam_width
+        ):
             return False
-        history_len = meta.step + 1
-        return (
-            meta.page_size == self.page_size
-            and meta.beam_width == self.beam_width
-            and 0 < meta.context_len <= self.max_context_len
-            and 0 < history_len <= self.max_history_len
-            and meta.context_pages.ndim == 1
-            and meta.context_pages.numel()
-            >= triton.cdiv(meta.context_len, self.page_size)
-            and meta.beam_pages.ndim == 2
-            and meta.beam_pages.shape[0] >= history_len
-            and meta.beam_pages.shape[1] >= self.pages_per_step
-            and meta.topk_indices.ndim == 2
-            and meta.topk_indices.shape[0] == self.beam_width
-            and meta.topk_indices.shape[1] >= history_len
-        )
+        for group in meta.groups:
+            history_len = group.step + 1
+            if not (
+                group.page_size == self.page_size
+                and group.beam_width == self.beam_width
+                and 0 < group.context_len <= self.max_context_len
+                and 0 < history_len <= self.max_history_len
+                and group.context_pages.ndim == 1
+                and group.context_pages.numel()
+                >= triton.cdiv(group.context_len, self.page_size)
+                and group.beam_pages.ndim == 2
+                and group.beam_pages.shape[0] >= history_len
+                and group.beam_pages.shape[1] >= self.pages_per_step
+                and group.topk_indices.ndim == 2
+                and group.topk_indices.shape[0] == self.beam_width
+                and group.topk_indices.shape[1] >= history_len
+            ):
+                return False
+        return True
 
     def load_replay_inputs(self, meta):
-        if not self.can_replay(meta, graph_size=self.beam_width):
+        if not self.can_replay(meta, graph_size=meta.batch_size * self.beam_width):
             raise ValueError("GR metadata exceeds the fixed beam graph input capacity")
-        _load_gr_graph_inputs[(triton.cdiv(self.address_count, 256),)](
-            meta.context_pages,
-            meta.beam_pages,
-            meta.topk_indices,
-            self.buffer,
-            meta.context_len,
-            meta.step + 1,
-            meta.context_pages.stride(0),
-            *meta.beam_pages.stride(),
-            *meta.topk_indices.stride(),
-            self.page_size,
-            self.beam_width,
-            self.context_capacity,
-            self.max_history_len,
-            self.pages_per_step,
-            self.address_count,
-            256,
-            num_warps=4,
-        )
-        self.backend.bind_beam_graph_inputs(self.snapshot, source=meta)
-        return self.snapshot
+        snapshot = self._snapshot(meta.batch_size)
+        for index, group in enumerate(meta.groups):
+            _load_gr_graph_inputs[(triton.cdiv(self.address_count, 256),)](
+                group.context_pages,
+                group.beam_pages,
+                group.topk_indices,
+                self.buffer[index * self.group_bytes : (index + 1) * self.group_bytes],
+                group.context_len,
+                group.step + 1,
+                group.context_pages.stride(0),
+                *group.beam_pages.stride(),
+                *group.topk_indices.stride(),
+                self.page_size,
+                self.beam_width,
+                self.context_capacity,
+                self.max_history_len,
+                self.pages_per_step,
+                self.address_count,
+                256,
+                num_warps=4,
+            )
+        if snapshot.row_indices is not None:
+            snapshot.row_indices.copy_(meta.row_indices)
+        self.backend.bind_beam_graph_inputs(snapshot, source=meta)
+        return snapshot

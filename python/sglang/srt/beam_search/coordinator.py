@@ -99,7 +99,12 @@ def _rows_topk_logprobs(pieces: Sequence[torch.Tensor], num_candidates: int):
         x = piece.float()
         # lse instead of a full [rows, vocab] log_softmax; topk order on raw
         # logits is identical under the monotone shift.
-        lse = torch.logsumexp(x, dim=-1, keepdim=True)
+        if x.is_cuda:
+            from sglang.kernels.ops.sampling.beam_selection import beam_logsumexp
+
+            lse = beam_logsumexp(x)
+        else:
+            lse = torch.logsumexp(x, dim=-1, keepdim=True)
         v, t = torch.topk(x, num_candidates, dim=-1)
         vals.append(v - lse)
         toks.append(t)
@@ -329,7 +334,13 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # GR has no stopped candidates to replace, so top-k suffices.
             # Frontier state stays on device until the deferred commit.
             device=self.req_to_token_pool.device,
-            device_history=self.trie_constraint is not None,
+            device_history=self.trie_constraint is not None
+            or (
+                gr_paged
+                and catalog is None
+                and user_params.ignore_eos
+                and not stop_token_ids
+            ),
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(

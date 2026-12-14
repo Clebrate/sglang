@@ -15,7 +15,11 @@ from sglang.kernels.ops.attention.flash_attention_v4 import (
 from sglang.kernels.ops.attention.gr_paged_decode_attention import (
     gr_paged_decode_attention,
 )
-from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata, GRPagedKVState
+from sglang.srt.beam_search.paged_kv import (
+    GRPagedBatchMetadata,
+    GRPagedForwardMetadata,
+    GRPagedKVState,
+)
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.gr_paged_backend import (
     GRPagedAttentionBackend,
@@ -133,18 +137,97 @@ def cute_decode_attention(q, key_pool, value_pool, metadata, scale):
     ).squeeze(0)
 
 
-def graph_backend(device="cpu", max_context_len=64):
+def batched_decode_case(batch=8, *, dim=2, page_size=16, device="cpu"):
+    width, heads, kv_heads = 5, 2, 1
+    queries, expected, keys, values, groups = [], [], [], [], []
+    page_offset = 0
+    for b, context_len in enumerate((1, 17, 35, 129, 257, 513, 769, 913)[:batch]):
+        steps = b % 3 + 1
+        context_k = torch.randn(context_len, kv_heads, dim).bfloat16()
+        context_v = torch.randn_like(context_k)
+        beam_k = torch.randn(steps, width, kv_heads, dim).bfloat16()
+        beam_v = torch.randn_like(beam_k)
+        ancestry = torch.arange(width)[:, None].expand(width, steps).clone()
+        ancestry[:, 0] = torch.arange(width) // 2 if steps > 1 else torch.arange(width)
+        q = torch.randn(width, heads, dim).bfloat16()
+        output = torch.empty_like(q)
+        for beam in range(width):
+            k = torch.cat((context_k, beam_k[torch.arange(steps), ancestry[beam]]))
+            v = torch.cat((context_v, beam_v[torch.arange(steps), ancestry[beam]]))
+            output[beam : beam + 1] = dense_attention(
+                q[beam : beam + 1], k, v, dim**-0.5
+            )
+        key, value, meta = layout(
+            context_k, context_v, beam_k, beam_v, page_size, ancestry
+        )
+        slot_offset = page_offset * page_size
+        groups.append(
+            replace(
+                meta,
+                context_locs=(meta.context_locs + slot_offset).to(device),
+                context_pages=(meta.context_pages + page_offset).to(device),
+                beam_pages=(meta.beam_pages + page_offset).to(device),
+                topk_indices=meta.topk_indices.to(device),
+                out_cache_loc=(meta.out_cache_loc + slot_offset).to(device),
+            )
+        )
+        page_offset += key.shape[0] // page_size
+        queries.append(q)
+        expected.append(output)
+        keys.append(key)
+        values.append(value)
+    # Scheduler rows hold all leaders, then each group's remaining beams.
+    q = torch.cat([x[:1] for x in queries] + [x[1:] for x in queries])
+    output = torch.cat([x[:1] for x in expected] + [x[1:] for x in expected])
+    return (
+        q.to(device),
+        output,
+        torch.cat(keys).to(device),
+        torch.cat(values).to(device),
+        GRPagedBatchMetadata.from_groups(groups),
+    )
+
+
+def graph_backend(device="cpu", max_context_len=64, *, max_rows=8, page_size=16):
     backend = GRPagedAttentionBackend.__new__(GRPagedAttentionBackend)
-    backend.page_size = 16
+    backend.page_size = page_size
     backend.req_to_token_pool = SimpleNamespace(
         req_to_token=torch.zeros(8, max_context_len, dtype=torch.int64, device=device),
         max_context_len=max_context_len,
     )
-    backend.init_cuda_graph_state(8, 8)
+    backend.init_cuda_graph_state(max_rows, max_rows)
     return backend
 
 
 class TestGRPagedAttention(unittest.TestCase):
+    def test_batched_backend_preserves_scheduler_row_order(self):
+        q, _, key, value, meta = batched_decode_case()
+        backend = graph_backend(max_context_len=1024, max_rows=len(q))
+        backend.forward_metadata = meta
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_kv_buffer=Mock(return_value=(key, value))
+        )
+        bias = torch.arange(8, dtype=q.dtype)[:, None, None, None]
+        backend._decode_attention = Mock(side_effect=lambda query, *args: query + bias)
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=2,
+            head_dim=2,
+            scaling=1.0,
+            is_cross_attention=False,
+            logit_cap=0,
+            sliding_window_size=-1,
+        )
+        actual = backend.forward_decode(
+            q, None, None, layer, SimpleNamespace(), save_kv_cache=False
+        )
+        row_bias = torch.cat((torch.arange(8), torch.arange(8).repeat_interleave(4)))
+        expected = q.reshape(len(q), -1) + row_bias[:, None].to(q.dtype)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        query = backend._decode_attention.call_args.args[0]
+        self.assertEqual(query.shape, (8, 5, 2, 2))
+        torch.testing.assert_close(query[:, 0], q[:8], atol=0, rtol=0)
+
     def test_prefill_consumes_previously_written_kv(self):
         context_k = torch.zeros(3, 1, 2)
         context_v = torch.tensor([2.0, 4.0, 6.0])[:, None, None].expand_as(context_k)
@@ -234,6 +317,86 @@ class TestGRPagedAttention(unittest.TestCase):
 
 
 class TestGRPagedGraphMetadata(unittest.TestCase):
+    def test_batched_native_provider_keeps_fixed_addresses_and_refreshes_rows(self):
+        from sglang.srt.beam_search.gr_graph_inputs import GRPagedBeamGraphInputs
+
+        q, _, _, _, meta = batched_decode_case()
+        backend = graph_backend(max_context_len=1024, max_rows=len(q))
+        provider = GRPagedBeamGraphInputs(backend, 5, 3, max_groups=8)
+        captured = provider.prepare_capture_inputs(len(q))
+        buffers = (*captured.decode_views, captured.context_lens, captured.history_lens)
+        pointers = [x.data_ptr() for x in (*buffers, captured.row_indices)]
+        self.assertEqual(captured.batch_size, 8)
+        self.assertEqual(captured.row_indices.shape, (8, 5))
+        self.assertFalse(provider.can_replay(meta, graph_size=len(q) + 5))
+        reversed_meta = GRPagedBatchMetadata.from_groups(reversed(meta.groups))
+        reversed_meta.row_indices.copy_(meta.row_indices.roll(1, dims=0))
+        for source in (meta, reversed_meta):
+            with patch(
+                "sglang.srt.beam_search.gr_graph_inputs._load_gr_graph_inputs"
+            ) as pack:
+                self.assertIs(provider.load_replay_inputs(source), captured)
+            calls = pack.__getitem__.return_value.call_args_list
+            self.assertEqual(len(calls), 8)
+            self.assertEqual(
+                [call.args[4:6] for call in calls],
+                [(group.context_len, group.step + 1) for group in source.groups],
+            )
+            self.assertEqual(len({call.args[3].data_ptr() for call in calls}), 8)
+            current = (
+                *captured.decode_views,
+                captured.context_lens,
+                captured.history_lens,
+            )
+            self.assertEqual(
+                [x.data_ptr() for x in (*current, captured.row_indices)], pointers
+            )
+            torch.testing.assert_close(captured.row_indices, source.row_indices)
+            self.assertIs(backend._loaded_beam_graph_inputs[0], source)
+        single = provider.prepare_capture_inputs(5)
+        self.assertEqual(single.batch_size, 1)
+        self.assertIsNone(single.row_indices)
+        self.assertIs(provider.prepare_capture_inputs(40), captured)
+
+    def test_fixed_width_generic_graph_loads_ragged_groups(self):
+        q, _, _, _, meta = batched_decode_case()
+        with patch(
+            "sglang.srt.layers.attention.gr_paged_backend."
+            "envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get",
+            return_value=5,
+        ):
+            backend = graph_backend(max_context_len=1024, max_rows=len(q))
+        captured = backend.prepare_beam_graph_inputs(len(q), 3)
+        buffers = (*captured.decode_views, captured.context_lens, captured.history_lens)
+        pointers = [x.data_ptr() for x in (*buffers, captured.row_indices)]
+        for source in (meta, GRPagedBatchMetadata.from_groups(reversed(meta.groups))):
+            self.assertIs(backend.load_beam_graph_inputs(source, len(q), 3), captured)
+            self.assertEqual(
+                captured.context_lens.tolist(), [x.context_len for x in source.groups]
+            )
+            self.assertEqual(
+                captured.history_lens.tolist(), [x.step + 1 for x in source.groups]
+            )
+            pages, beam_pages, ancestors = captured.decode_views
+            for b, group in enumerate(source.groups):
+                steps = group.step + 1
+                torch.testing.assert_close(
+                    pages[b, : group.context_pages.numel()], group.context_pages
+                )
+                torch.testing.assert_close(
+                    beam_pages[b, :steps], group.beam_pages[:steps]
+                )
+                torch.testing.assert_close(ancestors[b, :, :steps], group.topk_indices)
+            torch.testing.assert_close(captured.row_indices, source.row_indices)
+            current = (
+                *captured.decode_views,
+                captured.context_lens,
+                captured.history_lens,
+            )
+            self.assertEqual(
+                [x.data_ptr() for x in (*current, captured.row_indices)], pointers
+            )
+
     def test_provider_snapshot_survives_parent_padded_replay_view(self):
         from sglang.srt.beam_search.gr_graph_inputs import GRPagedBeamGraphInputs
 
@@ -569,6 +732,69 @@ class TestFA4GRPagedPrefillAttention(unittest.TestCase):
         self.assertLessEqual(error.max().item(), bound)
 
     @torch.inference_mode()
+    def test_batched_prefill_preserves_request_boundaries_and_prefixes(self):
+        context_lens = (1, 17, 35, 64, 65, 97, 128, 129)
+        prefixes = (0, 3, 34, 17, 64, 0, 96, 128)
+        request_rows = (7, 1, 6, 0, 5, 2, 4, 3)
+        page_size, dim = 128, 128
+        req_to_token = torch.zeros(8, max(context_lens), dtype=torch.int64)
+        queries, references, keys, values, cu_seqlens = [], [], [], [], [0]
+        page_offset = 0
+        for b, (length, prefix) in enumerate(zip(context_lens, prefixes)):
+            q = torch.randn(length - prefix, 2, dim).bfloat16()
+            k = torch.randn(length, 1, dim).bfloat16()
+            v = torch.randn_like(k) + b
+            references.append(dense_attention(q, k, v, dim**-0.5, offset=prefix))
+            unused = torch.full((1, 1, 1, dim), torch.nan, dtype=k.dtype)
+            key, value, meta = layout(
+                k, v, unused, unused, page_size, torch.zeros(1, 1, dtype=torch.int64)
+            )
+            req_to_token[request_rows[b], :length] = (
+                meta.context_locs + page_offset * page_size
+            )
+            page_offset += len(key) // page_size
+            queries.append(q)
+            keys.append(key)
+            values.append(value)
+            cu_seqlens.append(cu_seqlens[-1] + len(q))
+        key, value = torch.cat(keys).cuda(), torch.cat(values).cuda()
+        query = torch.cat(queries).cuda()
+        backend = GRPagedAttentionBackend.__new__(GRPagedAttentionBackend)
+        backend.page_size = page_size
+        backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token.cuda())
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_kv_buffer=Mock(return_value=(key, value)), set_kv_buffer=Mock()
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=[c - p for c, p in zip(context_lens, prefixes)],
+            extend_prefix_lens_cpu=list(prefixes),
+            req_pool_indices=torch.tensor(request_rows, device="cuda"),
+        )
+        backend.init_forward_metadata(batch)
+        self.assertEqual(
+            backend.forward_metadata.cache_seqlens.tolist(), list(context_lens)
+        )
+        self.assertEqual(backend.forward_metadata.cu_seqlens_q.tolist(), cu_seqlens)
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=2,
+            head_dim=dim,
+            scaling=dim**-0.5,
+            is_cross_attention=False,
+            logit_cap=0,
+            sliding_window_size=-1,
+        )
+        actual = backend.forward_extend(
+            query.flatten(1), None, None, layer, batch, save_kv_cache=False
+        )
+        self.assertTrue(torch.isfinite(actual).all().item())
+        torch.testing.assert_close(
+            actual.cpu(), torch.cat(references).flatten(1), atol=0.002, rtol=0.008
+        )
+        backend.token_to_kv_pool.set_kv_buffer.assert_not_called()
+
+    @torch.inference_mode()
     def test_pages_prefix_gqa_and_strided_pool(self):
         for dim in (64, 128):
             for page_size in (1, 2, 4, 8, 16, 32, 64, 96, 128, 256):
@@ -720,6 +946,79 @@ class TestFA4GRPagedPrefillAttention(unittest.TestCase):
 class TestCuTeGRPagedAttention(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(17)
+
+    def test_batched_backend_and_native_graph_match_independent_groups(self):
+        from sglang.srt.beam_search.gr_graph_inputs import GRPagedBeamGraphInputs
+
+        for batch_size in (1, 8):
+            with self.subTest(batch_size=batch_size):
+                q, expected, key, value, meta = batched_decode_case(
+                    batch_size, dim=128, page_size=128, device="cuda"
+                )
+                backend = graph_backend("cuda", 1024, max_rows=40, page_size=128)
+                backend.token_to_kv_pool = SimpleNamespace(
+                    get_kv_buffer=Mock(return_value=(key, value))
+                )
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE, gr_paged_metadata=meta
+                )
+                backend.init_forward_metadata(batch)
+                layer = SimpleNamespace(
+                    layer_id=0,
+                    tp_q_head_num=2,
+                    head_dim=128,
+                    scaling=128**-0.5,
+                    is_cross_attention=False,
+                    logit_cap=0,
+                    sliding_window_size=-1,
+                )
+                actual = backend.forward_decode(
+                    q, None, None, layer, batch, save_kv_cache=False
+                )
+                torch.testing.assert_close(
+                    actual.cpu(), expected.flatten(1), atol=0.002, rtol=0.008
+                )
+                provider = GRPagedBeamGraphInputs(backend, 5, 3, max_groups=8)
+                captured = provider.prepare_capture_inputs(len(q))
+                provider.load_replay_inputs(meta)
+                query = q.clone()
+                for _ in range(3):
+                    backend.forward_decode(
+                        query, None, None, layer, batch, save_kv_cache=False
+                    )
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    output = backend.forward_decode(
+                        query, None, None, layer, batch, save_kv_cache=False
+                    )
+                graph.replay()
+                torch.testing.assert_close(
+                    output.cpu(), expected.flatten(1), atol=0.002, rtol=0.008
+                )
+                # Reorder complete groups: each has different pages and C/S.
+                leaders = torch.arange(batch_size - 1, -1, -1)
+                members = (
+                    torch.arange(batch_size, len(q))
+                    .reshape(batch_size, 4)
+                    .flip(0)
+                    .flatten()
+                )
+                order = torch.cat((leaders, members))
+                reordered = GRPagedBatchMetadata.from_groups(reversed(meta.groups))
+                pointers = [x.data_ptr() for x in captured.decode_views]
+                self.assertIs(provider.load_replay_inputs(reordered), captured)
+                query.copy_(q.index_select(0, order.to(q.device)))
+                graph.replay()
+                torch.testing.assert_close(
+                    output.cpu(),
+                    expected.index_select(0, order).flatten(1),
+                    atol=0.002,
+                    rtol=0.008,
+                )
+                self.assertEqual(
+                    [x.data_ptr() for x in captured.decode_views], pointers
+                )
 
     def test_decode_preparation_waits_for_ancestry_producer(self):
         schedule, forward = torch.cuda.Stream(), torch.cuda.Stream()

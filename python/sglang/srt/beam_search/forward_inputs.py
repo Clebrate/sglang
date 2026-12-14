@@ -24,7 +24,10 @@ from sglang.srt.beam_search import shared_context_attention
 from sglang.srt.beam_search.trie_output_head import build_trie_row_levels
 
 if TYPE_CHECKING:
-    from sglang.srt.beam_search.paged_kv import GRPagedForwardMetadata
+    from sglang.srt.beam_search.paged_kv import (
+        GRPagedBatchMetadata,
+        GRPagedForwardMetadata,
+    )
     from sglang.srt.beam_search.shared_context_attention import BeamAttentionMetadata
     from sglang.srt.layers.attention.gr_paged_backend import _DecodeMetadata
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -38,7 +41,9 @@ class BeamForwardInputs:
     # Shared-context attention metadata for all-beam decode batches.
     attention_metadata: Optional[BeamAttentionMetadata] = None
     # GR uses page IDs and beam ancestry rather than native token-slot buckets.
-    gr_paged_metadata: Optional[GRPagedForwardMetadata | _DecodeMetadata] = None
+    gr_paged_metadata: Optional[
+        GRPagedForwardMetadata | GRPagedBatchMetadata | _DecodeMetadata
+    ] = None
 
 
 def build_beam_forward_inputs(

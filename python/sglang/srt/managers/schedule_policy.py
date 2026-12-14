@@ -1566,13 +1566,21 @@ class PrefillAdder:
         return bool(self.can_run_list) or not self.running_batch.is_empty()
 
     def _add_gr_paged_req(self, req: Req):
-        """Admit one group with its complete generated-KV budget."""
-        if self.can_run_list or (
-            self.running_batch is not None
-            and any(not r.finished() for r in self.running_batch.reqs)
-        ):
-            return AddReqResult.OTHER
+        """Batch equal-width GR groups with their complete generated-KV budgets."""
         state = req.beam_group.gr_paged_kv
+        active = self.can_run_list + (
+            [r for r in self.running_batch.reqs if not r.finished()]
+            if self.running_batch is not None
+            else []
+        )
+        for other in active:
+            group = other.beam_group
+            if (
+                group is None
+                or group.gr_paged_kv is None
+                or group.gr_paged_kv.beam_width != state.beam_width
+            ):
+                return AddReqResult.OTHER
         extend_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         needed = self.ceil_paged_tokens(extend_len) + state.arena_slots
         with self._lock_node(req.last_node):
@@ -1584,7 +1592,7 @@ class PrefillAdder:
                 req.prefix_len, extend_len, state.arena_slots, False, replay_len=0
             )
             self._commit_prefill_admission(req, admission, state_slots=0)
-        return AddReqResult.OTHER
+        return self.budget_state()
 
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]

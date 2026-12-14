@@ -34,6 +34,16 @@ class GRPagedForwardMetadata:
         default_factory=dict, init=False, repr=False, compare=False
     )
 
+    @property
+    def groups(self):
+        return (self,)
+
+    @property
+    def batch_size(self):
+        return 1
+
+    row_indices = None
+
     @cached_property
     def decode_views(self):
         return (
@@ -47,6 +57,75 @@ class GRPagedForwardMetadata:
         steps = torch.arange(self.step + 1, device=self.beam_pages.device)
         pages = self.beam_pages[steps[None, :], self.topk_indices // self.page_size]
         return pages * self.page_size + self.topk_indices % self.page_size
+
+
+@dataclass(frozen=True)
+class GRPagedBatchMetadata:
+    groups: tuple[GRPagedForwardMetadata, ...]
+    decode_workspace: dict = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    @classmethod
+    def from_groups(cls, groups):
+        groups = tuple(groups)
+        if not groups:
+            raise ValueError("GR decode requires at least one group")
+        if any(
+            (meta.page_size, meta.beam_width)
+            != (groups[0].page_size, groups[0].beam_width)
+            for meta in groups[1:]
+        ):
+            raise ValueError("GR batches require a common page size and beam width")
+        return groups[0] if len(groups) == 1 else cls(groups)
+
+    @property
+    def batch_size(self):
+        return len(self.groups)
+
+    @property
+    def page_size(self):
+        return self.groups[0].page_size
+
+    @property
+    def beam_width(self):
+        return self.groups[0].beam_width
+
+    @cached_property
+    def row_indices(self):
+        batch, width = self.batch_size, self.beam_width
+        device = self.groups[0].context_pages.device
+        leaders = torch.arange(batch, device=device, dtype=torch.int64)[:, None]
+        members = torch.arange(
+            batch, batch * width, device=device, dtype=torch.int64
+        ).reshape(batch, width - 1)
+        return torch.cat((leaders, members), dim=1)
+
+    @cached_property
+    def out_cache_loc(self):
+        return torch.cat(
+            [meta.out_cache_loc[:1] for meta in self.groups]
+            + [meta.out_cache_loc[1:] for meta in self.groups]
+        )
+
+    @cached_property
+    def decode_views(self):
+        groups = self.groups
+        pages = groups[0].context_pages
+        history = max(meta.step + 1 for meta in groups)
+        context_pages = pages.new_zeros(
+            (self.batch_size, max(meta.context_pages.numel() for meta in groups))
+        )
+        beam_pages = pages.new_zeros(
+            (self.batch_size, history, groups[0].beam_pages.shape[1])
+        )
+        ancestors = pages.new_zeros((self.batch_size, self.beam_width, history))
+        for b, meta in enumerate(groups):
+            steps = meta.step + 1
+            context_pages[b, : meta.context_pages.numel()].copy_(meta.context_pages)
+            beam_pages[b, :steps].copy_(meta.beam_pages[:steps])
+            ancestors[b, :, :steps].copy_(meta.topk_indices)
+        return context_pages, beam_pages, ancestors
 
 
 @dataclass

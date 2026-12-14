@@ -2905,13 +2905,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         ]
         if not states:
             return
-        assert len(states) == len(self.reqs) == 1
-        state = states[0]
+        assert len(states) == len(self.reqs)
         # Context ownership is complete; preparation failure can release it normally.
         succeeded = True
         try:
-            evict_from_tree_cache(self.tree_cache, state.arena_slots)
-            state.reserve(self.token_to_kv_pool_allocator)
+            evict_from_tree_cache(
+                self.tree_cache, sum(state.arena_slots for state in states)
+            )
+            for state in states:
+                state.reserve(self.token_to_kv_pool_allocator)
         except Exception:
             # Every rank reaches this pre-forward agreement even if metadata
             # preparation fails after its allocator returned a lease.
@@ -2927,7 +2929,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 )
                 succeeded = bool(ok.item())
         if not succeeded:
-            state.release(self.token_to_kv_pool_allocator.free)
+            for state in states:
+                state.release(self.token_to_kv_pool_allocator.free)
             raise MemoryError("Unable to reserve the GR beam arena on every TP rank.")
 
     def new_tokens_required_next_decode(
@@ -3315,11 +3318,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.gr_paged_metadata = None
         group = self.reqs[0].beam_group if self.reqs else None
         if group is not None and group.gr_paged_kv is not None:
-            assert len(self.reqs) == 1
-            context_locs = self.req_to_token_pool.req_to_token[
-                group.leader.kv.req_pool_idx, : group.prompt_len
-            ]
-            self.gr_paged_metadata = group.gr_paged_kv.prepare_decode(context_locs)
+            from sglang.srt.beam_search.paged_kv import GRPagedBatchMetadata
+
+            metadata = []
+            for req in self.reqs:
+                group = req.beam_group
+                context_locs = self.req_to_token_pool.req_to_token[
+                    group.leader.kv.req_pool_idx, : group.prompt_len
+                ]
+                metadata.append(group.gr_paged_kv.prepare_decode(context_locs))
+            self.gr_paged_metadata = GRPagedBatchMetadata.from_groups(tuple(metadata))
             self.out_cache_loc = self.gr_paged_metadata.out_cache_loc
         else:
             self.out_cache_loc = alloc_for_decode(self, token_per_req=1)
