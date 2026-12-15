@@ -530,6 +530,24 @@ class _GRPagedDecodeSm120:
                     fragment_v[None, None, 0],
                     accum,
                 )
+            # Preserve the FP32 softmax weight residual in a second BF16 MMA.
+            rP.store(
+                (scores.load() - scores.load().to(cutlass.BFloat16).to(cutlass.Float32))
+                .to(cutlass.BFloat16)
+            )
+            for k in cutlass.range_constexpr(cute.size(p_mma, mode=[2])):
+                cute.copy(
+                    smem_copy_v,
+                    shared_v_copy[None, None, k],
+                    fragment_v_copy[None, None, 0],
+                )
+                cute.gemm(
+                    tiled_mma_pv,
+                    accum,
+                    p_mma[None, None, k],
+                    fragment_v[None, None, 0],
+                    accum,
+                )
             # All shared-memory consumers finish before the next tile overwrites it.
             cute.arch.sync_threads()
 
