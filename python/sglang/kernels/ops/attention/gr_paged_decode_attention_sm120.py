@@ -9,6 +9,8 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.memory import SmemAllocator
 from quack import layout_utils
 
+from sglang.srt.environ import envs
+
 _LOG2_E = 1.4426950408889634
 _SPLIT_WAVES = 1
 # Empirical N64 context-work target; not a proven optimal split size.
@@ -33,6 +35,43 @@ def gr_paged_decode_attention(
     batch, width, q_heads, dim = q.shape
     kv_heads = key_pool.shape[1]
     assert dim in (64, 128), "SM120 supports head dimensions 64 and 128"
+
+    # Keep the O5 implementation below for disabled or unsupported KF inputs.
+    # The validated KF contract is P16/D128/BF16 with natural attention scaling.
+    if (
+        envs.SGLANG_USE_KF_SM120_DECODE.get()
+        and page_size == 16
+        and dim == 128
+        and scale == dim**-0.5
+        and all(
+            t.dtype == torch.bfloat16
+            and t.stride(-1) == 1
+            and t.data_ptr() % 16 == 0
+            and all(
+                stride > 0 and stride * t.element_size() % 16 == 0
+                for stride in t.stride()[:-1]
+            )
+            for t in (q, key_pool, value_pool)
+        )
+        and all(
+            t.dtype == torch.int64
+            for t in (context_pages, beam_pages, ancestor_columns)
+        )
+        and context_lens.dtype == torch.int32
+        and history_lens.dtype == torch.int32
+    ):
+        from .kf_sm120.decode import run
+
+        return run(
+            q,
+            key_pool,
+            value_pool,
+            context_pages,
+            beam_pages,
+            ancestor_columns,
+            context_lens,
+            history_lens,
+        )
 
     inputs = (
         q,
@@ -532,8 +571,10 @@ class _GRPagedDecodeSm120:
                 )
             # Preserve the FP32 softmax weight residual in a second BF16 MMA.
             rP.store(
-                (scores.load() - scores.load().to(cutlass.BFloat16).to(cutlass.Float32))
-                .to(cutlass.BFloat16)
+                (
+                    scores.load()
+                    - scores.load().to(cutlass.BFloat16).to(cutlass.Float32)
+                ).to(cutlass.BFloat16)
             )
             for k in cutlass.range_constexpr(cute.size(p_mma, mode=[2])):
                 cute.copy(

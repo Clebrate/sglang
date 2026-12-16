@@ -1,0 +1,28 @@
+{
+  "model": "Qwen/Qwen3-1.7B",
+  "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "dtype": "bfloat16",
+  "tp": 1,
+  "batch_size": 1,
+  "concurrency": 1,
+  "full_vocabulary": 151936,
+  "graphs": true,
+  "output_tokens": 3,
+  "prefill_forwards": 1,
+  "decode_forwards": 2,
+  "rounds": 3,
+  "warmups_per_round": 200,
+  "requests_per_round": 300,
+  "seed": 42,
+  "inputs": "fixed synthetic non-special token IDs; repeated across rounds",
+  "precision_gate": {
+    "atol": 0.002,
+    "rtol": 0.008,
+    "allowed_outliers": 0
+  },
+  "kf_source_sha256": "d123a39c3e163474ae0f4a2b28d0743390437d893fe9de05df5a7fd31c4d670e",
+  "main_split_source_sha256": "86d5a4aeadf8797110cd29ab5a7a5d63df76f155585a66d70e8377c38c2a777e",
+  "fusion_kernel_sha256": "d040bcb6d1f7d6a1b7dfd34ddf842649769ba452f6148ba625e90673d31343b9",
+  "fusion_dispatch_sha256": "2eb916e061ec6a963233924f3587e7dd7d7ac11633b531655427ee12ae2becc0",
+  "task_accuracy_certified": false
+}
