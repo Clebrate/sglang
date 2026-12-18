@@ -237,6 +237,14 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     if not req.skip_radix_cache_insert:
+        group = getattr(req, "beam_group", None)
+        if (
+            group is not None
+            and group.gr_paged_kv is not None
+            and tree_cache.supports_prefix_sharing()
+        ):
+            # A later decode can still read the pre-checkpoint context pages.
+            group.gr_paged_kv.wait_selection_ready()
         tree_cache.checkpoint(req, up_to=req.extend_end)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end

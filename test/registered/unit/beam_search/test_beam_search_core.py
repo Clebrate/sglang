@@ -212,13 +212,18 @@ class TestBeamGroup(CustomTestCase):
 
         # max_new_tokens reached: host decides, final top-k all finish.
         self.assertTrue(group.next_step_is_final())
+        self.assertFalse(group.launch_complete())
         fsel = select_final_topk(
             group.frontier_cum_logprobs,
             T([[-0.1, -0.9], [-0.05, -0.9]], torch.float32),
             T([[12, 13], [14, 15]], torch.int64),
             2,
         )
-        self.assertTrue(group.advance_final(fsel))
+        group.advance_final_frontier(fsel, tick=3)
+        self.assertTrue(group.launch_complete())
+        self.assertFalse(group.commit_pending(up_to_tick=2))
+        self.assertTrue(group.launch_complete())
+        self.assertTrue(group.commit_pending(up_to_tick=3))
 
         results = group.finalize()
         self.assertEqual(len(results), 2)

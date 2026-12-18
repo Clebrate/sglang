@@ -72,6 +72,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
 )
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -393,10 +394,14 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # Prefill-terminated (max_new_tokens == 1): no spawn, but the relay
             # slot still needs a token so an overshoot step has a valid input.
             self._stash_next_tokens([req.kv.req_pool_idx], next_tokens[:1])
+            if group.gr_paged_kv is not None:
+                group.gr_paged_kv.record_selection_ready()
             return
         self._spawn_member_rows(group, req)
         req.output_ids.append(0)  # length placeholder; DAG owns history
         self._stash_next_tokens(group.all_rows, next_tokens)
+        if group.gr_paged_kv is not None:
+            group.gr_paged_kv.record_selection_ready()
 
     def commit_prefill(self, req: Req, up_to_tick: Optional[int] = None) -> None:
         """Deferred half of the leader's prefill tick: fold the staged selection
@@ -417,7 +422,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             f"admission gate (get_num_allocatable_reqs) must reserve them."
         )
         device = self.req_to_token_pool.device
-        member_rows = torch.tensor(rows, dtype=torch.int64, device=device)
+        member_rows_cpu = torch.tensor(
+            rows, dtype=torch.int64, pin_memory=torch.device(device).type == "cuda"
+        )
+        member_rows = member_rows_cpu.to(device, non_blocking=True)
         alias_members_prompt_kv(
             self.req_to_token_pool.req_to_token,
             member_rows,
@@ -425,8 +433,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             group.prompt_len,
         )
         group.member_rows = member_rows
-        group.member_rows_cpu = torch.tensor(rows, dtype=torch.int64)
-        leader_row = torch.tensor(
+        group.member_rows_cpu = member_rows_cpu
+        leader_row = async_h2d(
             [leader.kv.req_pool_idx], dtype=torch.int64, device=device
         )
         group.all_rows = torch.cat([leader_row, member_rows])
@@ -552,6 +560,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # have no host state.
             group.leader.output_ids.append(0)
         self._stash_next_tokens(rows, next_tokens)
+        if group.gr_paged_kv is not None:
+            group.gr_paged_kv.record_selection_ready()
 
     def _reclaim_orphans(
         self, group: BeamGroup, up_to_tick: Optional[int] = None

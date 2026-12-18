@@ -66,8 +66,16 @@ def append_beam_tail(batch: ScheduleBatch) -> None:
     if not entries:
         return
 
-    leader_idx_cpu = torch.tensor(leader_idx, dtype=torch.int64)
-    widths_cpu = torch.tensor(widths, dtype=torch.int64)
+    leader_idx_cpu = torch.tensor(
+        leader_idx,
+        dtype=torch.int64,
+        pin_memory=torch.device(batch.device).type == "cuda",
+    )
+    widths_cpu = torch.tensor(
+        widths,
+        dtype=torch.int64,
+        pin_memory=torch.device(batch.device).type == "cuda",
+    )
     leader_idx_dev = leader_idx_cpu.to(batch.device, non_blocking=True)
     widths_dev = widths_cpu.to(batch.device, non_blocking=True)
 
@@ -76,20 +84,26 @@ def append_beam_tail(batch: ScheduleBatch) -> None:
     batch.seq_lens = torch.cat(
         [
             batch.seq_lens,
-            torch.repeat_interleave(batch.seq_lens[leader_idx_dev], widths_dev),
+            torch.repeat_interleave(
+                batch.seq_lens[leader_idx_dev], widths_dev, output_size=t
+            ),
         ]
     )
     if batch.seq_lens_cpu is not None:
         batch.seq_lens_cpu = torch.cat(
             [
                 batch.seq_lens_cpu,
-                torch.repeat_interleave(batch.seq_lens_cpu[leader_idx_cpu], widths_cpu),
+                torch.repeat_interleave(
+                    batch.seq_lens_cpu[leader_idx_cpu], widths_cpu, output_size=t
+                ),
             ]
         )
     batch.orig_seq_lens = torch.cat(
         [
             batch.orig_seq_lens,
-            torch.repeat_interleave(batch.orig_seq_lens[leader_idx_dev], widths_dev),
+            torch.repeat_interleave(
+                batch.orig_seq_lens[leader_idx_dev], widths_dev, output_size=t
+            ),
         ]
     )
     batch.seq_lens_sum = None
@@ -117,10 +131,28 @@ def strip_beam_tail(batch: ScheduleBatch) -> None:
     batch.seq_lens_sum = None
 
 
+def beam_launch_complete(req: Req) -> bool:
+    """Exclude groups whose terminal selection is awaiting an overlap commit."""
+    group = req.beam_group
+    return group is not None and group.launch_complete()
+
+
 def num_beam_member_rows(reqs) -> int:
     """Extra decode-slot demand: one slot per member row per step (beam
     requires page_size == 1)."""
     return sum(r.beam_group.num_member_rows for r in reqs if r.beam_group is not None)
+
+
+def is_beam_only_batch(batch: ScheduleBatch) -> bool:
+    tail = batch.beam_tail
+    if tail is not None:
+        return len(tail.entries) == tail.num_base_rows
+    mode = batch.forward_mode
+    return (
+        mode.is_extend()
+        and not mode.is_mixed()
+        and all(req.beam_group is not None for req in batch.reqs)
+    )
 
 
 def beam_retraction_order(sorted_indices: List[int], reqs: List[Req]) -> List[int]:

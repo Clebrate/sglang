@@ -21,6 +21,10 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
+class _Req(SimpleNamespace):
+    pass
+
+
 class TestGRRequestPolicy(CustomTestCase):
     def test_flag_defaults_cli_and_metadata(self):
         parser = argparse.ArgumentParser()
@@ -119,7 +123,7 @@ class TestGRRequestPolicy(CustomTestCase):
 class TestGRAdmission(CustomTestCase):
     def admit(self, enabled, width, *, page_size=1, pool_size=512, **kwargs):
         params = SamplingParams(beam_width=width, n=width, max_new_tokens=3, **kwargs)
-        req = SimpleNamespace(
+        req = _Req(
             sampling_params=params,
             session_id=None,
             lora_id=None,

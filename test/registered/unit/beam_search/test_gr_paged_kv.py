@@ -14,6 +14,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
+class _Req(SimpleNamespace):
+    pass
+
+
 class PageAllocator:
     """Nonadjacent physical pages expose accidental contiguous-arena assumptions."""
 
@@ -57,6 +61,49 @@ def context_locations(length, page_size):
 
 
 class TestGRPagedKV(unittest.TestCase):
+    def test_final_survivors_record_ready_after_stashing_tokens(self):
+        from sglang.srt.beam_search.coordinator import BeamCoordinator
+
+        calls = []
+        state = SimpleNamespace(
+            advance=Mock(),
+            record_selection_ready=lambda: calls.append("ready"),
+        )
+        group = SimpleNamespace(all_rows=torch.tensor([0, 1]), gr_paged_kv=state)
+        coordinator = SimpleNamespace(
+            _stash_next_tokens=lambda rows, tokens: calls.append("stash")
+        )
+        BeamCoordinator._apply_survivors(
+            coordinator, group, torch.tensor([2, 3]), None, 7
+        )
+        state.advance.assert_not_called()
+        self.assertEqual(calls, ["stash", "ready"])
+
+    def test_checkpoint_fences_only_shared_gr_context(self):
+        from sglang.srt.mem_cache.common import checkpoint_kv_cache
+
+        for prefix_sharing in (False, True):
+            with self.subTest(prefix_sharing=prefix_sharing):
+                calls = []
+                state = SimpleNamespace(
+                    wait_selection_ready=lambda: calls.append("wait")
+                )
+                req = SimpleNamespace(
+                    finished=lambda: False,
+                    skip_radix_cache_insert=False,
+                    beam_group=SimpleNamespace(gr_paged_kv=state),
+                    extend_end=17,
+                )
+                cache = SimpleNamespace(
+                    supports_prefix_sharing=lambda: prefix_sharing,
+                    checkpoint=lambda req, *, up_to: calls.append("checkpoint"),
+                )
+                checkpoint_kv_cache(req, cache)
+                self.assertEqual(
+                    calls, ["wait", "checkpoint"] if prefix_sharing else ["checkpoint"]
+                )
+                self.assertEqual(req.prefix_len, 17)
+
     def test_layout_and_ancestry_with_distinct_values(self):
         # Exercise independent context/beam page tails, multiple pages per step,
         # noncontiguous physical pages, duplicate parents, and retained pruning.
@@ -264,9 +311,8 @@ class TestGRPagedKV(unittest.TestCase):
             before = allocator.available_size()
             group = BeamGroup(beam_width=2, max_new_tokens=3)
             group.prompt_len = 3
-            group.leader = SimpleNamespace(
-                kv=SimpleNamespace(kv_committed_len=3, kv_allocated_len=3)
-            )
+            leader = _Req(kv=SimpleNamespace(kv_committed_len=3, kv_allocated_len=3))
+            group.leader = leader
             group.gr_paged_kv = GRPagedKVState(3, 2, 3, 4)
             group.gr_paged_kv.reserve(allocator)
             self.assertEqual(group.extra_uncached_tokens(), 8)
@@ -299,9 +345,8 @@ class TestGRPagedKV(unittest.TestCase):
         old_table = table.clone()
         group = BeamGroup(beam_width=2, max_new_tokens=3)
         group.prompt_len = 3
-        group.leader = SimpleNamespace(
-            output_ids=[], kv=SimpleNamespace(kv_committed_len=3)
-        )
+        leader = _Req(output_ids=[], kv=SimpleNamespace(kv_committed_len=3))
+        group.leader = leader
         group.all_rows = torch.tensor([0, 1])
         group.gr_paged_kv = GRPagedKVState(3, 2, 3, 4)
         group.gr_paged_kv.reserve(allocator)
@@ -344,7 +389,7 @@ class TestGRPagedKV(unittest.TestCase):
             (False, 1, 128, 128, None),
         ):
             with self.subTest(enabled=enabled, p=page_size, capacity=page_count):
-                req = SimpleNamespace(
+                req = _Req(
                     sampling_params=SamplingParams(
                         beam_width=17, n=17, max_new_tokens=3
                     ),

@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, List, Optional
 
 import msgspec
 
+from sglang.srt.beam_search.batch_tail import is_beam_only_batch
+
 if TYPE_CHECKING:
     import torch
 
@@ -35,7 +37,7 @@ if TYPE_CHECKING:
 class BeamLogitsCapture(msgspec.Struct):
     """The preserved raw logits, stashed on LogitsProcessorOutput.beam."""
 
-    leader_logits: torch.Tensor  # pre-sample clone of the leader rows
+    leader_logits: torch.Tensor  # leader rows
     tail_logits: Optional[torch.Tensor] = None  # member rows' slice (decode)
     leader_rows: Optional[List[int]] = None  # leaders' batch indices (extend)
 
@@ -45,8 +47,7 @@ def capture_pre_sample_logits(
     forward_batch: ForwardBatch,
     logits_output: Optional[LogitsProcessorOutput],
 ) -> None:
-    """Decode: split the member tail off logits/hidden_states/positions and
-    clone the leader rows. Extend: clone the leaders' rows. No-op otherwise."""
+    """Capture leader logits and split decode member rows before sampling."""
     if (
         batch is None
         or logits_output is None
@@ -61,18 +62,23 @@ def capture_pre_sample_logits(
         logits_output.next_token_logits = logits[:n]
         leader_rows = [e.leader_idx for e in batch.beam_tail.entries]
         logits_output.beam = BeamLogitsCapture(
-            leader_logits=logits[leader_rows].clone(),
+            leader_logits=(
+                logits[:n] if is_beam_only_batch(batch) else logits[leader_rows].clone()
+            ),
             tail_logits=logits[n:],
         )
         if logits_output.hidden_states is not None:
             logits_output.hidden_states = logits_output.hidden_states[:n]
         forward_batch.positions = forward_batch.positions[:n]
     elif forward_batch.forward_mode.is_extend():
-        # The leaders' first selection reads these prefill logits at the
-        # relay point, after sampling -- clone before it clobbers them.
+        # The leaders' first selection reads these logits at the relay point.
         leader_rows = [i for i, r in enumerate(batch.reqs) if r.beam_group is not None]
         if leader_rows:
             logits_output.beam = BeamLogitsCapture(
-                leader_logits=logits_output.next_token_logits[leader_rows].clone(),
+                leader_logits=(
+                    logits_output.next_token_logits
+                    if is_beam_only_batch(batch)
+                    else logits_output.next_token_logits[leader_rows].clone()
+                ),
                 leader_rows=leader_rows,
             )

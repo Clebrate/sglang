@@ -34,6 +34,10 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
+class _Req(SimpleNamespace):
+    pass
+
+
 def records(roots=(0, 2, 5), depth=3):
     return [
         {"item_id": i, "token_ids": [root, *suffix]}
@@ -165,7 +169,7 @@ class TestGRCatalog(CustomTestCase):
             ):
                 with self.subTest(enabled=enabled, budget=budget):
                     c = coordinator()
-                    req = SimpleNamespace(
+                    req = _Req(
                         sampling_params=SamplingParams(
                             beam_width=4,
                             n=4,
@@ -319,7 +323,8 @@ class TestGRCatalog(CustomTestCase):
         group = BeamGroup(beam_width=2, num_candidates=2, max_new_tokens=1)
         group.catalog = DeviceItemCatalog(ItemCatalog.from_records(records(), 8), "cpu")
         group.catalog_nodes = group.catalog.initial_nodes()
-        group.leader = SimpleNamespace(to_finish=None)
+        leader = _Req(to_finish=None)
+        group.leader = leader
         vals, toks = group.catalog.topk(
             torch.full((1, 8), float("nan")), group.catalog_nodes, 2, prefill=True
         )
