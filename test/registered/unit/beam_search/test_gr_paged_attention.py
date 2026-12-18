@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from math import gcd
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -628,6 +628,95 @@ class TestFA4GRPagedPrefillAttention(unittest.TestCase):
 class TestCuTeGRPagedAttention(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(17)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
+        "requires SM120",
+    )
+    def test_sm120_decode_precision_and_graph(self):
+        from sglang.kernels.ops.attention import gr_paged_decode_attention_sm120 as api
+
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+        for context, width, dim, scale_factor, padded in (
+            (1024, 256, 128, 1.0, False),
+            (4096, 256, 128, 1.0, False),
+            (97, 16, 64, 1.0, False),
+            (97, 16, 128, 0.75, False),
+            (97, 16, 128, 1.0, True),
+        ):
+            with self.subTest(
+                context=context, dim=dim, scale=scale_factor, padded=padded
+            ):
+
+                def rand(*shape):
+                    return (
+                        torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * 0.1
+                    )
+
+                heads, kv_heads, history = 16, 8, 2
+                q = rand(width, heads * dim + int(padded))[:, : heads * dim]
+                q = q.view(width, heads, dim)
+                ck, cv = rand(context, kv_heads, dim), rand(context, kv_heads, dim)
+                bk, bv = (
+                    rand(history, width, kv_heads, dim),
+                    rand(history, width, kv_heads, dim),
+                )
+                ancestry = torch.arange(width, device="cuda")[:, None].expand(
+                    -1, history
+                )
+                key, value, meta = layout(ck, cv, bk, bv, 16, ancestry)
+                selected = torch.arange(history, device="cuda")
+                hk = bk[selected, ancestry].float().repeat_interleave(2, dim=2)
+                hv = bv[selected, ancestry].float().repeat_interleave(2, dim=2)
+                context_scores = torch.einsum(
+                    "whd,chd->whc", q.float(), ck.float().repeat_interleave(2, dim=1)
+                )
+                history_scores = torch.einsum("whd,wshd->whs", q.float(), hk)
+                scale = dim**-0.5 * scale_factor
+                probability = torch.softmax(
+                    torch.cat((context_scores, history_scores), dim=-1) * scale, dim=-1
+                )
+                gold = torch.einsum(
+                    "whc,chd->whd",
+                    probability[..., :context],
+                    cv.float().repeat_interleave(2, dim=1),
+                )
+                gold += torch.einsum("whs,wshd->whd", probability[..., context:], hv)
+                args = (q.unsqueeze(0), key, value, *meta.decode_views)
+                kwargs = dict(
+                    context_lens=torch.tensor(
+                        [context], dtype=torch.int32, device="cuda"
+                    ),
+                    history_lens=torch.tensor(
+                        [history], dtype=torch.int32, device="cuda"
+                    ),
+                    page_size=16,
+                    scale=scale,
+                )
+                with patch.object(api, "_run_decode", wraps=api._run_decode) as routed:
+                    actual = api.gr_paged_decode_attention(*args, **kwargs)
+                self.assertEqual(
+                    routed.call_count,
+                    int(dim == 128 and scale_factor == 1.0 and not padded),
+                )
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replayed = api.gr_paged_decode_attention(*args, **kwargs)
+                for _ in range(3):
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.equal(actual, replayed))
+                self.assertTrue(torch.isfinite(actual).all().item())
+                self.assertEqual(
+                    int(
+                        (
+                            (actual[0].float() - gold).abs()
+                            > 0.002 + 0.008 * gold.abs()
+                        ).sum()
+                    ),
+                    0,
+                )
 
     def test_decode_preparation_waits_for_ancestry_producer(self):
         schedule, forward = torch.cuda.Stream(), torch.cuda.Stream()

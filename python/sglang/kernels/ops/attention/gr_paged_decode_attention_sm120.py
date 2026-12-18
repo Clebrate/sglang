@@ -1,8 +1,7 @@
-"""SM120 paged GR decode with adaptive-precision KF and O5 fallback.
+"""SM120 paged GR decode with adaptive PV precision.
 
-The public entry point selects the validated KF path for supported inputs.
-The O5 implementation below remains the disabled/unsupported-input fallback.
-The KF implementation is kept in the last section of this same module.
+P16/D128 BF16 inputs with natural scaling use the optimized implementation.
+Other supported inputs retain the general paged-decode fallback.
 """
 
 import cuda.bindings.driver as cuda
@@ -26,8 +25,6 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.memory import SmemAllocator
 from quack import layout_utils
 
-from sglang.srt.environ import envs
-
 # The asynchronous copy primitive moved in newer CuTe releases.
 try:
     _copy_async = cute.arch.cp_async_shared_global
@@ -38,7 +35,7 @@ _LOG2_E = 1.4426950408889634
 _SPLIT_WAVES = 1
 # Empirical N64 context-work target; not a proven optimal split size.
 _CONTEXT_TOKENS_PER_SPLIT = 1024
-_COMPILED = {}
+_FALLBACK_COMPILED = {}
 
 
 def gr_paged_decode_attention(
@@ -59,11 +56,9 @@ def gr_paged_decode_attention(
     kv_heads = key_pool.shape[1]
     assert dim in (64, 128), "SM120 supports head dimensions 64 and 128"
 
-    # Keep the O5 implementation below for disabled or unsupported KF inputs.
-    # The validated KF contract is P16/D128/BF16 with natural attention scaling.
+    # Dispatch by input contract; the general path handles other supported inputs.
     if (
-        envs.SGLANG_USE_KF_SM120_DECODE.get()
-        and page_size == 16
+        page_size == 16
         and dim == 128
         and scale == dim**-0.5
         and all(
@@ -83,7 +78,7 @@ def gr_paged_decode_attention(
         and context_lens.dtype == torch.int32
         and history_lens.dtype == torch.int32
     ):
-        return _run_kf_decode(
+        return _run_decode(
             q,
             key_pool,
             value_pool,
@@ -149,7 +144,7 @@ def gr_paged_decode_attention(
         (tile_m, tile_n),
         tuple((t.dtype, tuple(t.shape), tuple(t.stride())) for t in inputs),
     )
-    compiled = _COMPILED.get(cache_key)
+    compiled = _FALLBACK_COMPILED.get(cache_key)
     with torch.cuda.device(q.device):
         out = torch.empty_like(q)
         partials = out
@@ -179,7 +174,7 @@ def gr_paged_decode_attention(
                 for i, t in enumerate(tensors)
             ]
 
-            kernel = _GRPagedDecodeSm120(
+            kernel = _FallbackDecode(
                 dim,
                 q_heads // kv_heads,
                 page_size,
@@ -196,14 +191,14 @@ def gr_paged_decode_attention(
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
-            _COMPILED[cache_key] = compiled
+            _FALLBACK_COMPILED[cache_key] = compiled
 
         compiled(*tensors, float(scale))
 
         return out
 
 
-class _GRPagedDecodeSm120:
+class _FallbackDecode:
     def __init__(
         self,
         head_dim,
@@ -778,7 +773,7 @@ class _GRPagedDecodeSm120:
 
 
 # -----------------------------------------------------------------------------
-# KF adaptive-precision implementation. Keep the device arithmetic unchanged.
+# Adaptive-precision implementation.
 # -----------------------------------------------------------------------------
 
 @dsl_user_op
@@ -853,10 +848,10 @@ def rn_div(a, b, *, loc=None, ip=None):
         asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
 
 
-_KF_COMPILED = {}
+_DECODE_COMPILED = {}
 
 
-def _run_kf_decode(q, key_pool, value_pool, context_pages, beam_pages, ancestor_columns,
+def _run_decode(q, key_pool, value_pool, context_pages, beam_pages, ancestor_columns,
         context_lens, history_lens):
     b, w, h, d = q.shape
     hk = key_pool.shape[1]
@@ -899,19 +894,19 @@ def _run_kf_decode(q, key_pool, value_pool, context_pages, beam_pages, ancestor_
                    context_lens, history_lens, workspace, partial, stats, out, flags, ranges, rscratch)
         cache_key = (q.device, m, n, splits, short, bulk, tail, teams, sm,
                      tuple((t.dtype, tuple(t.shape), t.stride()) for t in tensors))
-        fn = _KF_COMPILED.get(cache_key)
+        fn = _DECODE_COMPILED.get(cache_key)
         if fn is None:
             args = [from_dlpack(t.detach(), assumed_align=16 if i < 3 or i >= 8 else t.element_size(),
                                 use_32bit_stride=False, enable_tvm_ffi=True)
                     for i, t in enumerate(tensors)]
-            dec = _KFDecode(m, n, d, h // hk, splits, short, teams, bulk, tail)
+            dec = _Decode(m, n, d, h // hk, splits, short, teams, bulk, tail)
             # Cap merge registers only as far as one resident wave of
             # merge blocks requires; the cold repair path may spill.
             dec.merge_occupancy = min(8, max(2, (8*tail*b + sm - 1)//sm)) if tail else 0
             fn = cute.compile(dec, *args,
                               cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                               options="--enable-tvm-ffi")
-            _KF_COMPILED[cache_key] = fn
+            _DECODE_COMPILED[cache_key] = fn
         fn(*tensors)
         return out
 
@@ -1156,7 +1151,7 @@ def scaled_halfpair(raw,*,loc=None,ip=None):
         asm_dialect=llvm.AsmDialect.AD_ATT,loc=loc,ip=ip))
 
 
-class _KFDecode:
+class _Decode:
     def __init__(self, m, n, d, group, splits, short, teams, bulk, tail):
         self.bulk, self.tail = bulk, tail
         self.local_v = bulk == 0

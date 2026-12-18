@@ -1,5 +1,5 @@
 default_stages: [pre-commit, pre-push, manual]
-# Preserve the generated KF device code in the consolidated SM120 module.
+# Preserve the generated device code in the SM120 module.
 exclude: ^(python/sglang/multimodal_gen/csrc|python/sglang/kernels/ops/diffusion/render|python/sglang/kernels/ops/attention/flash_attn/cute|python/sglang/kernels/jit/csrc/diffusion/vsa_block_sparse_sm100|python/sglang/kernels/ops/attention/gr_paged_decode_attention_sm120\.py$)
 
 repos:

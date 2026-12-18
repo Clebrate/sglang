@@ -1472,8 +1472,6 @@ class Envs:
     SGLANG_USE_DEEPGEMM_BMM = EnvBool(False)
     # SM120 BF16 gate/up GEMM with SwiGLU in the QuACK epilogue.
     SGLANG_USE_QUACK_SWIGLU_GEMM = EnvBool(False)
-    # Disable to retain the precision-fixed O5 SM120 decode path for ablation.
-    SGLANG_USE_KF_SM120_DECODE = EnvBool(True)
     SGLANG_DEEPGEMM_SANITY_CHECK = EnvBool(False)
     SGLANG_DEEPGEMM_PDL = EnvBool(True)
     SGLANG_ENABLE_FP8_BLOCK_GEMV = EnvBool(False)
