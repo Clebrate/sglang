@@ -17,7 +17,6 @@ import torch
 class TestKFSm120Dispatch(unittest.TestCase):
     def test_dispatch_and_original_precision_gate(self):
         from sglang.kernels.ops.attention import gr_paged_decode_attention_sm120 as api
-        from sglang.kernels.ops.attention.kf_sm120 import decode as kf
         from sglang.srt.environ import envs
 
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -104,11 +103,13 @@ class TestKFSm120Dispatch(unittest.TestCase):
                 with envs.SGLANG_USE_KF_SM120_DECODE.override(False):
                     o5 = api.gr_paged_decode_attention(*inputs, **kwargs)
                 with envs.SGLANG_USE_KF_SM120_DECODE.override(True):
-                    with patch.object(kf, "run", wraps=kf.run) as tracked:
+                    with patch.object(
+                        api, "_run_kf_decode", wraps=api._run_kf_decode
+                    ) as tracked:
                         actual = api.gr_paged_decode_attention(*inputs, **kwargs)
                         self.assertEqual(tracked.call_count, int(eligible))
                     if eligible:
-                        direct = kf.run(*inputs, lens[:1], lens[1:])
+                        direct = api._run_kf_decode(*inputs, lens[:1], lens[1:])
                         self.assertTrue(torch.equal(actual, direct))
                     else:
                         self.assertTrue(torch.equal(actual, o5))
