@@ -890,32 +890,35 @@ class _GRPagedDecode:
                 for r in cutlass.range_constexpr(num_rows):
                     local_beam = output_coordinates_mn[r, 0][0]
                     beam = beam_begin + local_beam
-                    slot = cutlass.Int64(0)
-                    current_row = cutlass.Int64(0)
                     store_current = persist
                     if cutlass.const_expr(self.bounded_current_beams):
                         store_current = persist and beam < beam_widths[batch]
                     score = cutlass.Float32(0.0)
+                    current_row = cutlass.Int64(0)
+                    slot = cutlass.Int64(0)
                     if beam < q.shape[1]:
                         if read_current:
                             current_row = cutlass.Int64(batch * q.shape[1] + beam)
                             if cutlass.const_expr(self.mapped_current_rows):
                                 current_row = cutlass.Int64(row_indices[batch, beam])
-                            if store_current:
-                                page = cutlass.Int64(
-                                    beam_pages[
-                                        batch, history_step, beam // self.page_size
-                                    ]
-                                )
-                                slot = (
-                                    page * cutlass.Int64(self.page_size)
-                                    + beam % self.page_size
-                                )
+                            key_slot = cutlass.Int64(0)
+                            if cutlass.const_expr(self.write_current):
+                                if store_current:
+                                    page = cutlass.Int64(
+                                        beam_pages[
+                                            batch, history_step, beam // self.page_size
+                                        ]
+                                    )
+                                    key_slot = (
+                                        page * cutlass.Int64(self.page_size)
+                                        + beam % self.page_size
+                                    )
                             for k in cutlass.range_constexpr(self.head_dim // 4):
                                 dim = quad_lane + k * 4
                                 key = current_key[current_row, kv_head, dim]
-                                if store_current:
-                                    key_pool[slot, kv_head, dim] = key
+                                if cutlass.const_expr(self.write_current):
+                                    if store_current:
+                                        key_pool[key_slot, kv_head, dim] = key
                                 score += cutlass.Float32(
                                     sQ[local_beam, dim]
                                 ) * cutlass.Float32(key)
@@ -937,6 +940,22 @@ class _GRPagedDecode:
                                 score += cutlass.Float32(
                                     sQ[local_beam, dim]
                                 ) * cutlass.Float32(key_pool[slot, kv_head, dim])
+                    # Keep only V materialized, after dot has released its K
+                    # temporaries. Its independent loads still precede softmax.
+                    history_values = cute.make_rmem_tensor(
+                        (num_output_columns,), cutlass.BFloat16
+                    )
+                    if beam < q.shape[1]:
+                        if read_current:
+                            for c in cutlass.range_constexpr(num_output_columns):
+                                dim = output_coordinates_mn[r, c][1]
+                                history_values[c] = current_value[
+                                    current_row, kv_head, dim
+                                ]
+                        else:
+                            for c in cutlass.range_constexpr(num_output_columns):
+                                dim = output_coordinates_mn[r, c][1]
+                                history_values[c] = value_pool[slot, kv_head, dim]
                     # Keep shuffles outside the tail-beam predicate.
                     for i in cutlass.range_constexpr(2):
                         score += cute.arch.shuffle_sync_bfly(score, offset=1 << i)
@@ -948,18 +967,28 @@ class _GRPagedDecode:
                         row_sum[r] = row_sum[r] * old_weight + token_weight
                         row_max[r] = new_max
                         for c in cutlass.range_constexpr(num_output_columns):
-                            dim = output_coordinates_mn[r, c][1]
-                            value = cutlass.Float32(0.0)
-                            if read_current:
-                                current = current_value[current_row, kv_head, dim]
-                                if store_current:
-                                    value_pool[slot, kv_head, dim] = current
-                                value = cutlass.Float32(current)
-                            else:
-                                value = cutlass.Float32(value_pool[slot, kv_head, dim])
+                            value = cutlass.Float32(history_values[c])
                             accum_mn[r, c] = (
                                 accum_mn[r, c] * old_weight + token_weight * value
                             )
+                        if cutlass.const_expr(self.write_current):
+                            if read_current and store_current:
+                                # Compute the destination in this short scope;
+                                # no destination address spans the softmax.
+                                page = cutlass.Int64(
+                                    beam_pages[
+                                        batch, history_step, beam // self.page_size
+                                    ]
+                                )
+                                value_slot = (
+                                    page * cutlass.Int64(self.page_size)
+                                    + beam % self.page_size
+                                )
+                                for c in cutlass.range_constexpr(num_output_columns):
+                                    dim = output_coordinates_mn[r, c][1]
+                                    value_pool[value_slot, kv_head, dim] = history_values[
+                                        c
+                                    ]
 
             for r in cutlass.range_constexpr(num_rows):
                 beam = beam_begin + output_coordinates_mn[r, 0][0]
