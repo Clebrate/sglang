@@ -960,11 +960,15 @@ class TestCuTeGRPagedAttention(unittest.TestCase):
         torch.manual_seed(17)
 
     @torch.inference_mode()
-    def test_current_kv_fused_store_and_graph_runtime_persistence(self):
+    def test_current_kv_direct_read_separate_store_and_graph_runtime_persistence(self):
         batch, heads, kv_heads, dim, page_size = 2, 4, 2, 128, 128
         # The first case has multiple context splits; the second has one split
-        # and an incomplete beam CTA. Both use fragmented physical pages.
-        for width, context_lens in ((17, (513, 769)), (129, (17, 35))):
+        # and an incomplete beam CTA. Its D stride also exercises scalar copy.
+        # Both use fragmented physical pages.
+        for width, context_lens, source_step in (
+            (17, (513, 769), 1),
+            (129, (17, 35), 2),
+        ):
             with self.subTest(width=width):
                 rows = torch.cat(
                     (
@@ -975,8 +979,10 @@ class TestCuTeGRPagedAttention(unittest.TestCase):
                 )
                 q = torch.randn(batch, width, heads, dim).bfloat16()
                 expected = torch.empty_like(q)
-                source = torch.randn(batch * width, (heads + 2 * kv_heads) * dim)
-                source = source.bfloat16()
+                source_storage = torch.randn(
+                    batch * width, (heads + 2 * kv_heads) * dim * source_step
+                ).bfloat16()
+                source = source_storage[:, ::source_step]
                 current_k = source[:, heads * dim : (heads + kv_heads) * dim].view(
                     -1, kv_heads, dim
                 )
@@ -1046,7 +1052,8 @@ class TestCuTeGRPagedAttention(unittest.TestCase):
                 torch.testing.assert_close(
                     legacy.cpu(), expected, atol=0.002, rtol=0.008
                 )
-                source = source.cuda()
+                source_storage = source_storage.cuda()
+                source = source_storage[:, ::source_step]
                 current_k = source[:, heads * dim : (heads + kv_heads) * dim].view(
                     -1, kv_heads, dim
                 )
@@ -1055,6 +1062,8 @@ class TestCuTeGRPagedAttention(unittest.TestCase):
                 )
                 self.assertFalse(current_k.is_contiguous())
                 self.assertFalse(current_v.is_contiguous())
+                self.assertEqual(current_k.stride(-1), source_step)
+                self.assertEqual(current_v.stride(-1), source_step)
                 current_slots = torch.stack(current_slots).cuda()
                 key[current_slots.flatten()] = torch.nan
                 value[current_slots.flatten()] = torch.nan
