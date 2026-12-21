@@ -583,7 +583,10 @@ class _GRPagedDecode:
         first_tile = num_context_tiles * split // self.num_splits
         last_tile = num_context_tiles * (split + 1) // self.num_splits
 
-        # Producers join only the initialization CTA barrier, below.
+        if cutlass.const_expr(self.tma_kv):
+            # Publish the pipeline barriers before Q loads and TMA run independently.
+            cute.arch.sync_threads()
+
         if warp_idx < self.consumer_warps:
             vector_q = cutlass.Boolean(False)
             if cutlass.const_expr(
@@ -648,7 +651,11 @@ class _GRPagedDecode:
                     sQ[local_beam, dim] = q_value
 
         cute.arch.fence_view_async_shared()
-        cute.arch.sync_threads()
+        if cutlass.const_expr(self.tma_kv):
+            if warp_idx < self.consumer_warps:
+                primitives.barrier_cta_sync(0, thread_count=self.consumer_threads)
+        else:
+            cute.arch.sync_threads()
 
         if cutlass.const_expr(self.tma_kv):
             if warp_idx >= self.consumer_warps:

@@ -967,7 +967,7 @@ class TestCuTeGRPagedAttention(unittest.TestCase):
         # Both use fragmented physical pages.
         for width, context_lens, source_step in (
             (17, (513, 769), 1),
-            (129, (17, 35), 2),
+            (129, (145, 179), 2),
         ):
             with self.subTest(width=width):
                 rows = torch.cat(
