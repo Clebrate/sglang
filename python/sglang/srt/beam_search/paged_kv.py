@@ -30,6 +30,7 @@ class GRPagedForwardMetadata:
     beam_pages: torch.Tensor
     topk_indices: torch.Tensor
     out_cache_loc: torch.Tensor
+    persist_current: bool = True
     decode_workspace: dict = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -246,6 +247,7 @@ class GRPagedKVState:
             beam_pages=self.beam_pages,
             topk_indices=topk_indices,
             out_cache_loc=out_cache_loc,
+            persist_current=self.step < self.output_len - 2,
         )
 
     def advance(self, parent_idx: torch.Tensor) -> None:

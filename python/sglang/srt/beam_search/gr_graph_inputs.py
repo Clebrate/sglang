@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
     do_not_specialize=[
         "context_len",
         "history_len",
+        "persist_current",
         "context_stride",
         "beam_step_stride",
         "beam_page_stride",
@@ -27,6 +28,7 @@ def _load_gr_graph_inputs(
     Packed,
     context_len,
     history_len,
+    persist_current,
     context_stride,
     beam_step_stride,
     beam_page_stride,
@@ -73,9 +75,18 @@ def _load_gr_graph_inputs(
     tl.store(addresses + index, value, mask=index < ADDRESS_COUNT)
     if tl.program_id(0) == 0:
         lengths = (Packed + ADDRESS_COUNT * 8).to(tl.pointer_type(tl.int32))
-        component = tl.arange(0, 2)
+        component = tl.arange(0, 4)
         tl.store(
-            lengths + component, tl.where(component == 0, context_len, history_len)
+            lengths + component,
+            tl.where(
+                component == 0,
+                context_len,
+                tl.where(
+                    component == 1,
+                    history_len,
+                    tl.where(component == 2, persist_current, WIDTH),
+                ),
+            ),
         )
 
 
@@ -84,7 +95,8 @@ class GRPagedBeamGraphInputs:
 
     Page IDs and ancestry columns retain the production GR kernel protocol.
     Each group record contains int64 context pages, beam pages and beam-coalesced
-    ancestry, followed by two int32 runtime lengths. Actual K/V is never moved.
+    ancestry, followed by int32 lengths, persistence and valid width. Actual K/V
+    is never moved here.
     """
 
     @classmethod
@@ -155,7 +167,7 @@ class GRPagedBeamGraphInputs:
         beam_count = max_history_len * self.pages_per_step
         ancestor_count = beam_width * max_history_len
         self.address_count = self.context_capacity + beam_count + ancestor_count
-        self.group_bytes = self.address_count * 8 + 8
+        self.group_bytes = self.address_count * 8 + 16
         self.buffer = torch.empty(
             max_groups * self.group_bytes,
             dtype=torch.uint8,
@@ -193,6 +205,8 @@ class GRPagedBeamGraphInputs:
             decode_views=(pages, beam_pages, ancestors),
             context_lens=lengths[:, 0],
             history_lens=lengths[:, 1],
+            persist_current=lengths[:, 2],
+            beam_widths=lengths[:, 3],
             row_indices=None if num_groups == 1 else self._row_indices[:num_groups],
         )
         self._snapshots[num_groups] = snapshot
@@ -210,6 +224,7 @@ class GRPagedBeamGraphInputs:
         snapshot = self._snapshot(size // self.beam_width)
         self.buffer.zero_()
         snapshot.context_lens.fill_(1)
+        snapshot.beam_widths.fill_(self.beam_width)
         if snapshot.row_indices is not None:
             torch.arange(size, out=snapshot.row_indices.view(-1))
         return snapshot
@@ -253,6 +268,7 @@ class GRPagedBeamGraphInputs:
                 self.buffer[index * self.group_bytes : (index + 1) * self.group_bytes],
                 group.context_len,
                 group.step + 1,
+                int(group.persist_current),
                 group.context_pages.stride(0),
                 *group.beam_pages.stride(),
                 *group.topk_indices.stride(),

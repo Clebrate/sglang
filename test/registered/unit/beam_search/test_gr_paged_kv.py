@@ -179,6 +179,7 @@ class TestGRPagedKV(unittest.TestCase):
                     for step in range(depth - 1):
                         metadata = state.prepare_decode(context)
                         self.assertEqual(metadata.step, step)
+                        self.assertEqual(metadata.persist_current, step < depth - 2)
                         self.assertEqual(metadata.topk_indices.shape, (width, step + 1))
                         current_slots = set(metadata.out_cache_loc.tolist())
                         self.assertEqual(len(current_slots), width)
