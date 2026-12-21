@@ -71,6 +71,13 @@ def gr_paged_decode_attention(
             )
             for t in (q, key_pool, value_pool)
         )
+        # The optimized gather kernels flatten each KV token as H * D.
+        # TP head slices retain the full pool's token stride and must use
+        # the general path, which supports those strided views.
+        and all(
+            t.stride(1) == dim and t.stride(0) == kv_heads * dim
+            for t in (key_pool, value_pool)
+        )
         and all(
             t.dtype == torch.int64
             for t in (context_pages, beam_pages, ancestor_columns)
