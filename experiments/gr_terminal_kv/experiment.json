@@ -1,0 +1,60 @@
+{
+  "baseline_commit": "776175818e27e87048bff7cc68b46158ee2eb337",
+  "status": "frozen experiment; not enabled in the production branch",
+  "workload": {
+    "model": "Qwen3-1.7B body plus original LHA sparse Trie head",
+    "B": 1,
+    "concurrency": 1,
+    "C": 4096,
+    "W": 2000,
+    "P": 128,
+    "output_tokens": 3,
+    "decode_forwards": 2,
+    "return_n": 16,
+    "trie": true,
+    "graph": true,
+    "overlap": true,
+    "radix": false,
+    "dtype": "bfloat16",
+    "TP": 1
+  },
+  "e2e": {
+    "rounds": 2,
+    "warmup_each_window": 50,
+    "formal_each_window": 100,
+    "arrival": "serial closed loop, one request in flight",
+    "candidate_order": "reverse second round",
+    "control": "replay original 776 at each round end",
+    "keep_all_requests": true,
+    "timing": "Before HTTPConnection creation through full response body; complete_call_mean_ms additionally includes JSON encoding/parsing."
+  },
+  "arms": {
+    "baseline_776": "Unchanged original 776 path for every decode; native writer and pool reads.",
+    "terminal_direct_write": "Nonterminal decode unchanged 776. Additional terminal graph uses shared unified current loader and retains native writer.",
+    "terminal_direct_skip": "Same nonterminal 776 and same additional terminal graph/current loader as write; omit terminal native writer entirely."
+  },
+  "candidate_files": {
+    "overlay.py": "Call install(arm) before model initialization/graph capture. Keep the original baseline attention module. The existing BeamDecodeCudaGraphRunner captures one additional terminal variant.",
+    "candidates/terminal_paged_kv.py": "For candidate runtimes, replace python/sglang/srt/beam_search/paged_kv.py with this baseline-derived CPU metadata overlay. The GPU metadata layout is unchanged.",
+    "candidates/current_unified_load.py": "Loaded as the independent gr_terminal_current module, only during terminal graph capture. Baseline and nonterminal decode use the original module."
+  },
+  "deployment": "Use a separate checkout/runtime for each arm. The complete benchmark infrastructure and raw reports are retained separately; this branch freezes experimental code and aggregate results.",
+  "correctness": {
+    "numerical": "Existing FP64/BF16 oracle, NaN-poisoned current pool, row mapping, stride and graph replay; atol=0.002, rtol=0.008. Same current loader shared by both candidate arms.",
+    "model_outputs": "All 800 formal requests retained; ordered 16 SID outputs and scores identical; maximum score difference 0.",
+    "graph_hit_rate": 1.0,
+    "cached_tokens": 0
+  },
+  "selection": "The terminal variant is selected only when every GR group in the batch is terminal. Other batches retain the original graph.",
+  "not_changed": [
+    "Attention mathematical definition",
+    "Nonterminal decode",
+    "KV allocator",
+    "GPU metadata layout",
+    "Prefill",
+    "Request scheduling",
+    "Trie selection",
+    "Q/O reordering"
+  ],
+  "latency_change_definition": "(candidate / baseline - 1) * 100%; negative is faster"
+}
