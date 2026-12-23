@@ -337,14 +337,19 @@ class BeamGroup:
         """Length-normalized score: cum_logprob / num_tokens ** length_penalty."""
         return cum_logprob / (num_tokens**self.length_penalty)
 
-    def finalize(self) -> List[BeamResult]:
-        """Materialize the top beam_width sequences, best score first."""
+    def finalize(self, *, ranked_limit: Optional[int] = None) -> List[BeamResult]:
+        """Materialize all beams by default, or a ranked prefix of device results."""
         assert self.state == BeamGroupState.FINISHED
         if self.device_history:
             assert self._device_final_tokens is not None
             assert self._device_final_cum_logprobs is not None
-            token_rows = self._device_final_tokens.tolist()
-            cum_logprobs = self._device_final_cum_logprobs.tolist()
+            final_tokens = self._device_final_tokens
+            final_scores = self._device_final_cum_logprobs
+            if ranked_limit is not None:
+                final_tokens = final_tokens[:ranked_limit]
+                final_scores = final_scores[:ranked_limit]
+            token_rows = final_tokens.tolist()
+            cum_logprobs = final_scores.tolist()
             results = [
                 BeamResult(
                     tokens=tokens,

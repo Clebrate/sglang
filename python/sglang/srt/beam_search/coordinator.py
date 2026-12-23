@@ -734,8 +734,19 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if getattr(group.leader, "to_finish", None) is not None:
             self._abort_group(group)
             return
+        # Final decode top-k already ranks equal-length GR trie sequences by score.
+        if (
+            self.trie_constraint is not None
+            and group.gr_paged_kv is not None
+            and group.device_history
+            and group.num_committed > 1
+            and group.num_committed == group.max_new_tokens
+            and 0 < group.num_return < group.beam_width
+        ):
+            group.final_results = group.finalize(ranked_limit=group.num_return)
+        else:
+            group.final_results = group.finalize()
         # The leader carries the best sequence's finish reason.
-        group.final_results = group.finalize()
         top = group.final_results[0]
         leader = group.leader
         if top.matched_token is not None:
