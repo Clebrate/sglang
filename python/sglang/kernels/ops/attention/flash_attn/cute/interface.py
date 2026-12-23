@@ -27,6 +27,7 @@ if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
     cute_dsl_ptxas.patch()
 
 
+from sglang.kernels.ops.attention import fa4_sm120
 from sglang.kernels.ops.attention.fa4_sm120.dispatch import (
     get_forward_host,
     try_cached_paged_decode,
@@ -1891,7 +1892,10 @@ def _flash_attn_fwd(
 def _get_jit_cache(name: str):
     return get_jit_cache(
         name,
-        source_paths=(os.path.dirname(os.path.abspath(__file__)),),
+        source_paths=(
+            os.path.dirname(os.path.abspath(__file__)),
+            os.path.dirname(os.path.abspath(fa4_sm120.__file__)),
+        ),
         enable_tvm_ffi=True,
     )
 

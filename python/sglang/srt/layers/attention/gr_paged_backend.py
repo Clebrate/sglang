@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_with_kvcache
+from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -320,10 +320,12 @@ class GRPagedAttentionBackend(AttentionBackend):
             context_len = prefix + query_len
             if context_len < 1 or query_len < 1:
                 raise ValueError("gr_paged requires a nonempty prefill suffix")
-            context_locs = self.req_to_token_pool.req_to_token[
-                batch.req_pool_indices[0], :context_len
-            ]
-            pages = context_locs[:: self.page_size] // self.page_size
+            pages = (
+                self.req_to_token_pool.req_to_token[
+                    batch.req_pool_indices[:1], : context_len : self.page_size
+                ].squeeze(0)
+                // self.page_size
+            )
             # Subdivide allocator pages into zero-copy prefill KV views.
             prefill_page_size = gcd(self.page_size, 64)
             ratio = self.page_size // prefill_page_size
@@ -374,14 +376,15 @@ class GRPagedAttentionBackend(AttentionBackend):
     def _prefill_attention(self, q, key_pool, value_pool, meta, scale, out=None):
         kv_heads, head_dim = key_pool.shape[-2:]
         page_size = meta.prefill_page_size
-        return flash_attn_with_kvcache(
+        return flash_attn_varlen_func(
             q=q,
-            k_cache=paged_kv_view(key_pool, page_size, kv_heads, head_dim),
-            v_cache=paged_kv_view(value_pool, page_size, kv_heads, head_dim),
+            k=paged_kv_view(key_pool, page_size, kv_heads, head_dim),
+            v=paged_kv_view(value_pool, page_size, kv_heads, head_dim),
             page_table=meta.block_table,
-            cache_seqlens=meta.cache_seqlens,
+            seqused_k=meta.cache_seqlens,
             cu_seqlens_q=meta.cu_seqlens_q,
             max_seqlen_q=q.shape[0],
+            max_seqlen_k=meta.context_len,
             softmax_scale=scale,
             causal=True,
             num_splits=0,
