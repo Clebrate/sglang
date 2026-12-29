@@ -39,8 +39,11 @@ from sglang.srt.beam_search.types import (
     PACKED_TOKEN_DTYPE,
     PackedBeamOutput,
 )
+from sglang.srt.utils.device import async_d2h
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.catalog import DeviceItemCatalog
+    from sglang.srt.beam_search.paged_kv import GRPagedKVState
     from sglang.srt.managers.req import Req
 
 
@@ -79,11 +82,16 @@ class BeamGroup:
         stop_token_ids: Sequence[int] = (),
         max_new_tokens: int,
         num_return: Optional[int] = None,
+        num_candidates: Optional[int] = None,
         device: torch.device | str = "cpu",
         device_history: bool = False,
     ):
         self.beam_width = beam_width
-        self.num_candidates = 2 * beam_width
+        self.num_candidates = (
+            num_candidates if num_candidates is not None else 2 * beam_width
+        )
+        if self.num_candidates < beam_width:
+            raise ValueError("num_candidates must be at least beam_width.")
         self.length_penalty = length_penalty
         self.max_new_tokens = max_new_tokens
         self.num_return = num_return if num_return is not None else beam_width
@@ -106,9 +114,9 @@ class BeamGroup:
         self._device_parents: List[torch.Tensor] = []
         self._device_final_tokens: Optional[torch.Tensor] = None
         self._device_final_cum_logprobs: Optional[torch.Tensor] = None
-        # Selection results staged by the launch half as (forward tick, sel),
-        # consumed in tick order by commit.
+        # Pending selections and their optional score checks, in commit order.
         self._pending_steps: List[tuple] = []
+        self._catalog_finish = None
         # Set once by the coordinator when the group leaves the live set
         # (finish / abort / dead-leader); guards double bookkeeping.
         self.retired = False
@@ -116,6 +124,14 @@ class BeamGroup:
         # Scheduler wiring, filled in from outside the search core. Members have
         # no Req, so their seq len and KV lengths are implied by the leader's.
         self._leader: Optional[weakref.ref] = None
+        self.gr_enabled = False
+        # Optional request-owned compact beam arena. Context stays on Req.kv.
+        self.gr_paged_kv: Optional[GRPagedKVState] = None
+        # Immutable catalog storage is shared by groups; frontier nodes belong
+        # to this group and advance in the launch half alongside the KV map.
+        self.catalog: Optional[DeviceItemCatalog] = None
+        self.catalog_id: Optional[str] = None
+        self.catalog_nodes: Optional[torch.Tensor] = None
         # Device [k-1] member row indices, and the same rows on host (for
         # row-slot free). None until the post-prefill spawn / after free.
         self.member_rows: Optional[torch.Tensor] = None
@@ -146,6 +162,8 @@ class BeamGroup:
     def extra_uncached_tokens(self) -> int:
         """Uncached KV the group holds beyond the leader's own window, which the
         generic per-req sum already counts."""
+        if self.gr_paged_kv is not None:
+            return self.gr_paged_kv.reserved_slots
         if self.all_rows is None:
             return 0
         end = self.leader.kv.kv_allocated_len
@@ -156,10 +174,13 @@ class BeamGroup:
         return held - (end - start)
 
     def decode_slot_budget(self) -> Optional[int]:
-        """Unallocated decode slots needed to finish, for fixed-length (trie)
-        groups that never stop early; None defers to the generic estimate,
-        also once the group has retired."""
-        if not self.device_history or self.retired:
+        """Unallocated decode slots for fixed-length groups, or None for an estimate."""
+        if self.retired:
+            return None
+        if self.gr_paged_kv is not None:
+            state = self.gr_paged_kv
+            return 0 if state.has_reservation else state.arena_slots
+        if not self.device_history or self.trie_prefix_codes is None:
             return None
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)
@@ -171,7 +192,28 @@ class BeamGroup:
 
     def launch_complete(self) -> bool:
         """Whether the launch half has already staged the terminal selection."""
+        if self._catalog_finish is not None:
+            self._resolve_catalog_finish()
         return self.num_generated >= self.max_new_tokens
+
+    def stage_catalog_finish(self, tick: int, forced: torch.Tensor, sel: FinalSelect):
+        # Prepare the optional final token on the selection stream. Wait only
+        # when filtering the next batch or committing this tick.
+        flag = async_d2h(forced)
+        output = self._stage_catalog_output(sel)
+        ready = torch.cuda.current_stream(forced.device).record_event()
+        self._catalog_finish = (tick, flag, ready, sel, output)
+
+    def _resolve_catalog_finish(self):
+        tick, flag, ready, sel, output = self._catalog_finish
+        self._catalog_finish = None
+        ready.synchronize()
+        if bool(flag):
+            # The preceding selection already checks every score in this prefix.
+            self.num_generated += 1
+            self._pending_steps.append((tick, sel, None, None, output))
+        elif self.leader is not None:
+            self.leader.output_ids.append(0)
 
     def advance_frontier(self, sel: SelectResult, tick: int = 0) -> None:
         """Launch half of one selection step: evolve the frontier tensor and
@@ -179,14 +221,52 @@ class BeamGroup:
         assert self.state == BeamGroupState.DECODING
         self.frontier_cum_logprobs = sel.new_cum_logprobs
         self.num_generated += 1
-        self._pending_steps.append((tick, sel))
+        self._stage_selection(tick, sel)
 
     def advance_final_frontier(self, sel: FinalSelect, tick: int = 0) -> None:
         """Launch half of a length-terminated step: stage only (the final step
         needs no next frontier)."""
         assert self.state == BeamGroupState.DECODING
         self.num_generated += 1
-        self._pending_steps.append((tick, sel))
+        self._stage_selection(tick, sel)
+
+    def _stage_selection(self, tick: int, sel: SelectResult | FinalSelect) -> None:
+        finite = ready = output = None
+        if self.catalog is not None:
+            scores = (
+                sel.cum_logprobs
+                if isinstance(sel, FinalSelect)
+                else sel.new_cum_logprobs
+            )
+            finite = torch.isfinite(scores).all()
+            if scores.is_cuda:
+                # Queue the check before a later batch can occupy the forward stream.
+                finite = async_d2h(finite)
+                if (
+                    self.device_history
+                    and isinstance(sel, FinalSelect)
+                    and self.num_generated == self.max_new_tokens
+                ):
+                    output = self._stage_catalog_output(sel)
+                ready = torch.cuda.current_stream(scores.device).record_event()
+        self._pending_steps.append((tick, sel, finite, ready, output))
+
+    def _stage_catalog_output(self, sel: FinalSelect):
+        # A preceding selection can still be pending, including a forced
+        # terminal token's parent on the same tick.
+        history = list(zip(self._device_tokens, self._device_parents))
+        for _, step, *_ in self._pending_steps:
+            history.append((step.next_tokens, step.parent_idx))
+        n = self.num_return
+        path = [sel.tokens[:n]]
+        indices = sel.parent_idx[:n]
+        for i in reversed(range(len(history))):
+            tokens, parents = history[i]
+            path.append(tokens[indices])
+            if i:
+                indices = parents[indices]
+        tokens = torch.stack(path[::-1], dim=1)
+        return async_d2h(tokens), async_d2h(sel.cum_logprobs[:n])
 
     def last_staged_selection(self):
         """The most recently staged selection (SelectResult or FinalSelect)."""
@@ -194,23 +274,38 @@ class BeamGroup:
 
     def clear_staged(self) -> None:
         """Drop every staged selection without committing it."""
+        self._catalog_finish = None
         self._pending_steps.clear()
 
     def commit_pending(self, up_to_tick: Optional[int] = None) -> bool:
         """Deferred half: consume staged selections into the DAG (the D2H sync
         point). Returns True when this commit finishes the group."""
         if self.state == BeamGroupState.FINISHED:
-            self._pending_steps.clear()
+            self.clear_staged()
             return False
+        if self._catalog_finish is not None and (
+            up_to_tick is None or self._catalog_finish[0] <= up_to_tick
+        ):
+            self._resolve_catalog_finish()
         while self._pending_steps:
-            tick, sel = self._pending_steps[0]
+            tick, sel, finite, ready, output = self._pending_steps[0]
             # Tick gate: copy_done covers only kernels enqueued up to that
             # forward, so a later-staged step may not be readable yet.
             if up_to_tick is not None and tick > up_to_tick:
                 break
             self._pending_steps.pop(0)
+            if ready is not None:
+                ready.synchronize()
+            if finite is not None and not bool(finite):
+                from sglang.srt.managers.req_types import FINISH_ABORT
+
+                self.leader.request_finish(
+                    FINISH_ABORT("Catalog selection produced non-finite scores.")
+                )
+                self.clear_staged()
+                return True
             finished = (
-                self._commit_final(sel)
+                self._commit_final(sel, output)
                 if isinstance(sel, FinalSelect)
                 else self._commit_step(sel)
             )
@@ -260,22 +355,20 @@ class BeamGroup:
             return True
         return False
 
-    def _commit_final(self, sel: FinalSelect) -> bool:
+    def _commit_final(self, sel: FinalSelect, output=None) -> bool:
         new_len = self.num_committed + 1
         if self.device_history:
-            parent_idx = sel.parent_idx
-            reversed_tokens = [sel.tokens]
-            for tokens, parents in zip(
-                reversed(self._device_tokens),
-                reversed(self._device_parents),
-            ):
-                reversed_tokens.append(tokens[parent_idx])
-                parent_idx = parents[parent_idx]
-            self._device_final_tokens = torch.stack(
-                list(reversed(reversed_tokens)),
-                dim=1,
-            )
-            self._device_final_cum_logprobs = sel.cum_logprobs
+            if output is None:
+                parent_idx = sel.parent_idx
+                reversed_tokens = [sel.tokens]
+                for tokens, parents in zip(
+                    reversed(self._device_tokens),
+                    reversed(self._device_parents),
+                ):
+                    reversed_tokens.append(tokens[parent_idx])
+                    parent_idx = parents[parent_idx]
+                output = torch.stack(reversed_tokens[::-1], dim=1), sel.cum_logprobs
+            self._device_final_tokens, self._device_final_cum_logprobs = output
             self._device_tokens.clear()
             self._device_parents.clear()
             self.num_committed = new_len
@@ -315,7 +408,7 @@ class BeamGroup:
         """Length-normalized score: cum_logprob / num_tokens ** length_penalty."""
         return cum_logprob / (num_tokens**self.length_penalty)
 
-    def finalize_packed(self) -> Optional[PackedBeamOutput]:
+    def finalize_packed(self, *, ranked: bool = False) -> Optional[PackedBeamOutput]:
         """Materialize top num_return device-history sequences as flat bytes."""
         assert self.state == BeamGroupState.FINISHED and self.device_history
         assert self._device_final_tokens is not None
@@ -328,15 +421,15 @@ class BeamGroup:
         if k <= 0:
             return None
         denom = float(self.num_committed**self.length_penalty)
+        # A sorted final top-k permits slicing before both D2H transfers.
+        device_scores = self._device_final_cum_logprobs
+        if ranked:
+            device_scores = device_scores[:k]
         scores = (
-            np.ascontiguousarray(
-                self._device_final_cum_logprobs.cpu().numpy(), dtype=PACKED_SCORE_DTYPE
-            )
+            np.ascontiguousarray(device_scores.cpu().numpy(), dtype=PACKED_SCORE_DTYPE)
             / denom
         )
-        # Check if scores are out of descending order: the O(n) guard handles unsorted
-        # FinalSelect inputs (direct callers or a future sorted=False top-k).
-        if total > 1 and bool(np.any(scores[:-1] < scores[1:])):
+        if not ranked and total > 1 and bool(np.any(scores[:-1] < scores[1:])):
             order = np.argsort(-scores, kind="stable")[:k]
             toks = self._device_final_tokens.to(dtype=torch.int32).cpu().numpy()[order]
             scores = scores[order]
@@ -362,8 +455,10 @@ class BeamGroup:
         if self.device_history:
             assert self._device_final_tokens is not None
             assert self._device_final_cum_logprobs is not None
-            token_rows = self._device_final_tokens.tolist()
-            cum_logprobs = self._device_final_cum_logprobs.tolist()
+            # Both regular and forced catalog finals are ranked on device.
+            limit = self.num_return if self.catalog is not None else None
+            token_rows = self._device_final_tokens[:limit].tolist()
+            cum_logprobs = self._device_final_cum_logprobs[:limit].tolist()
             results = [
                 BeamResult(
                     tokens=tokens,
